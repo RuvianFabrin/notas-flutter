@@ -1,0 +1,623 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_quill/flutter_quill.dart' as quill;
+import 'package:provider/provider.dart';
+import '../data/models.dart';
+import '../logic/gtd_service.dart';
+import '../logic/image_service.dart';
+import '../logic/custom_image_embed_builder.dart';
+import '../logic/quill_image_service.dart';
+
+class UnifiedEditor extends StatefulWidget {
+  final Entity entity;
+  final bool isNewItem;
+
+  const UnifiedEditor({
+    super.key,
+    required this.entity,
+    required this.isNewItem,
+  });
+
+  @override
+  State<UnifiedEditor> createState() => _UnifiedEditorState();
+}
+
+class _UnifiedEditorState extends State<UnifiedEditor> {
+  late TextEditingController titleController;
+  late EntityType currentType;
+  late List<String> tags;
+  late TextEditingController tagInputController;
+  final FocusNode tagFocusNode = FocusNode();
+  List<String> allAvailableTags = [];
+  quill.QuillController? quillController;
+  bool isSaving = false;
+  bool hasChanges = false;
+  // NOVO: Guarda o estado inicial da entidade para comparação
+  late Entity _initialEntity;
+  
+  // Serviços para gerenciamento de imagens
+  late ImageService _imageService;
+  late QuillImageService _quillImageService;
+  
+
+
+
+  @override
+  void initState() {
+    super.initState();
+    _initialEntity = widget.entity;
+    titleController = TextEditingController(text: widget.entity.title);
+    currentType = widget.entity.type;
+    tags = List.from(widget.entity.tags);
+    
+    // Inicializar campo de pesquisa vazio
+    tagInputController = TextEditingController();
+    print('🔍 Campo de pesquisa inicializado');
+    
+    // Inicializar serviços de imagem usando Provider
+    _imageService = context.read<ImageService>();
+    _quillImageService = QuillImageService(_imageService);
+    
+    initializeQuillController();
+    final service = context.read<GtdService>();
+    allAvailableTags = service.allTags.toList();
+    
+    titleController.addListener(onChanged);
+    quillController?.addListener(onChanged);
+    
+    // Migrar imagens se necessário (executar após o build)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _migrateImagesIfNeeded();
+    });
+  }
+
+  void onChanged() {
+    final isTitleChanged = titleController.text != _initialEntity.title;
+    final isQuillChanged = quillController != null &&
+        jsonEncode(quillController!.document.toDelta().toJson()) != _initialEntity.description;
+    final areTagsChanged = !listEquals(tags, _initialEntity.tags);
+
+    print('🔄 OnChanged - Tags atuais: $tags, Tags iniciais: ${_initialEntity.tags}, Tags mudaram: $areTagsChanged');
+
+    final currentChanges = isTitleChanged || isQuillChanged || areTagsChanged;
+    
+    if (currentChanges != hasChanges) {
+      setState(() {
+        hasChanges = currentChanges;
+      });
+      
+      // Auto-salvamento removido
+    }
+  }
+  
+  Future<void> _migrateImagesIfNeeded() async {
+    if (_quillImageService.needsMigration(_initialEntity.description)) {
+      try {
+        final migratedDescription = await _quillImageService.migrateDescription(_initialEntity.description);
+        if (migratedDescription != null && migratedDescription != _initialEntity.description) {
+          // Atualizar o controller com a descrição migrada
+          if (quillController != null) {
+            quillController!.dispose();
+          }
+          
+          final doc = quill.Document.fromJson(jsonDecode(migratedDescription));
+          quillController = quill.QuillController(
+            document: doc,
+            selection: const TextSelection.collapsed(offset: 0),
+          );
+          quillController?.addListener(onChanged);
+          
+          // Marcar como alterado para salvar a migração
+          setState(() {
+            hasChanges = true;
+          });
+          
+          debugPrint('✅ Imagens migradas com sucesso no editor');
+        }
+      } catch (e) {
+        debugPrint('❌ Erro na migração de imagens: $e');
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    titleController.removeListener(onChanged);
+    quillController?.removeListener(onChanged);
+    titleController.dispose();
+    tagInputController.dispose();
+    tagFocusNode.dispose();
+    quillController?.dispose();
+    super.dispose();
+  }
+
+  void initializeQuillController() {
+    if (quillController != null) return;
+    
+    try {
+      if (widget.entity.description != null && widget.entity.description!.isNotEmpty) {
+        final doc = quill.Document.fromJson(jsonDecode(widget.entity.description!));
+        quillController = quill.QuillController(
+          document: doc,
+          selection: const TextSelection.collapsed(offset: 0),
+        );
+      } else {
+        quillController = quill.QuillController.basic();
+      }
+    } catch (e) {
+      quillController = quill.QuillController.basic();
+      if (widget.entity.description != null && widget.entity.description!.isNotEmpty) {
+        quillController!.document.insert(0, widget.entity.description!);
+      }
+    }
+    
+    quillController?.addListener(onChanged);
+  }
+
+  Future<void> saveChanges() async {
+    if (isSaving || !hasChanges) return;
+
+    setState(() {
+      isSaving = true;
+    });
+
+    // Processar tags antes de salvar
+    _syncTagsWithQuillContent();
+
+    final service = context.read<GtdService>();
+    final messenger = ScaffoldMessenger.of(context);
+
+    final description = quillController != null
+        ? jsonEncode(quillController!.document.toDelta().toJson())
+        : _initialEntity.description;
+
+    final updatedEntity = _initialEntity.copyWith(
+      title: titleController.text,
+      description: description,
+      type: currentType,
+      tags: tags,
+    );
+
+    print('💾 Salvando entidade com tags: ${updatedEntity.tags}');
+
+    if (widget.isNewItem) {
+      await service.createEntity(updatedEntity);
+      // Atualiza a entidade inicial para refletir o novo item salvo
+      _initialEntity = updatedEntity;
+    } else {
+      await service.updateEntity(updatedEntity);
+       _initialEntity = updatedEntity;
+    }
+
+    if (mounted) {
+      setState(() {
+        isSaving = false;
+        hasChanges = false;
+      });
+
+      // ALTERADO: Mostra um snackbar em vez de sair da tela
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Salvo com sucesso!'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  void deleteItem() async {
+    final navigator = Navigator.of(context);
+    final service = context.read<GtdService>();
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Confirmar Exclusão'),
+        content: const Text('Você tem certeza que deseja excluir este item?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Excluir'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm ?? false) {
+      await service.deleteEntity(widget.entity.id);
+      if (mounted) {
+        navigator.pop();
+      }
+    }
+  }
+
+  void markAsDone() async {
+    final navigator = Navigator.of(context);
+    final service = context.read<GtdService>();
+
+    final updatedEntity = widget.entity.copyWith(
+      status: EntityStatus.done,
+    );
+
+    await service.updateEntity(updatedEntity);
+    if (mounted) {
+      navigator.pop();
+    }
+  }
+
+  void addTag(String tag) {
+    final trimmedTag = tag.trim().replaceAll(',', '');
+    print('🏷️ Tentando adicionar tag: "$trimmedTag"');
+    
+    if (trimmedTag.isNotEmpty && !tags.contains(trimmedTag)) {
+      setState(() {
+        tags.add(trimmedTag);
+        print('✅ Tag adicionada: $trimmedTag, Total: ${tags.length}');
+        onChanged();
+      });
+    } else {
+      print('❌ Tag não adicionada: ${trimmedTag.isEmpty ? "vazia" : "já existe"}');
+    }
+  }
+
+  void removeTag(String tag) {
+    setState(() {
+      tags.remove(tag);
+      onChanged();
+    });
+  }
+  
+
+  
+  Set<String> _extractHashtagsFromQuillText() {
+    if (quillController == null) return {};
+    
+    try {
+      // Obter texto plano do Quill
+      final plainText = quillController!.document.toPlainText();
+      
+      // Regex para encontrar hashtags: # seguido de letras, números ou _
+      final hashtagRegex = RegExp(r'#([a-zA-Z0-9_\u00C0-\u017F]+)');
+      final matches = hashtagRegex.allMatches(plainText);
+      
+      // Extrair apenas o texto da hashtag (sem o #)
+      final hashtags = matches
+          .map((match) => match.group(1)!) // group(1) é o conteúdo sem #
+          .where((tag) => tag.isNotEmpty)
+          .toSet();
+      
+      print('🏷️ Hashtags encontradas no texto: $hashtags');
+      return hashtags;
+    } catch (e) {
+      print('❌ Erro ao extrair hashtags: $e');
+      return {};
+    }
+  }
+  
+  void _syncTagsWithQuillContent() {
+    // Extrair hashtags do conteúdo do Quill
+    final quillHashtags = _extractHashtagsFromQuillText();
+    
+    // Manter tags existentes (não processar campo de pesquisa como tags)
+    final allTags = quillHashtags.toList();
+    
+    // Atualizar tags
+    tags = allTags;
+    
+    print('🏷️ Tags finais processadas no salvamento: $tags');
+  }
+  
+  void _searchInEditor(String searchTerm) {
+    if (quillController == null || searchTerm.isEmpty) return;
+    
+    try {
+      // Obter texto plano do editor
+      final plainText = quillController!.document.toPlainText();
+      
+      // Procurar termo (case insensitive)
+      final searchIndex = plainText.toLowerCase().indexOf(searchTerm.toLowerCase());
+      
+      if (searchIndex != -1) {
+        // Mover cursor para a posição encontrada e selecionar o texto
+        quillController!.updateSelection(
+          TextSelection(
+            baseOffset: searchIndex,
+            extentOffset: searchIndex + searchTerm.length,
+          ),
+          quill.ChangeSource.local,
+        );
+        
+        print('🔍 Texto encontrado na posição $searchIndex: "$searchTerm"');
+      } else {
+        print('🔍 Texto não encontrado: "$searchTerm"');
+      }
+    } catch (e) {
+      print('❌ Erro na pesquisa: $e');
+    }
+  }
+  
+
+  
+  Future<void> _insertImageFromGallery() async {
+    if (quillController == null) return;
+    
+    try {
+      await _quillImageService.insertImageFromGallery(quillController!);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Erro ao inserir imagem: $e')),
+        );
+      }
+    }
+  }
+  
+  Future<void> _insertImageFromCamera() async {
+    if (quillController == null) return;
+    
+    try {
+      await _quillImageService.insertImageFromCamera(quillController!);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Erro ao capturar imagem: $e')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final defaultTextColor = Theme.of(context).textTheme.bodyMedium?.color;
+
+    return PopScope(
+      canPop: false,
+      onPopInvoked: (didPop) async {
+        if (didPop) return;
+        
+        // Salvar se houver mudanças antes de sair
+        if (hasChanges && !isSaving) {
+          await saveChanges();
+        }
+        
+        if (context.mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: Scaffold(
+      appBar: AppBar(
+        titleSpacing: 0,
+        title: _buildSearchSection(),
+        actions: [
+          isSaving
+              ? const Padding(
+                  padding: EdgeInsets.all(12.0),
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                )
+              : IconButton(
+                  icon: const Icon(Icons.save),
+                  color: hasChanges ? Theme.of(context).colorScheme.primary : Colors.grey,
+                  onPressed: hasChanges ? saveChanges : null,
+                ),
+        ],
+      ),
+      body: Column(
+        children: [
+          if (quillController != null) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        // PRIMEIRO: Formatação básica (Bold, Italic, Sublinhado, Cores)
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.bold,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_bold,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.italic,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_italic,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.underline,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_underlined,
+                          ),
+                        ),
+                        quill.QuillToolbarColorButton(
+                          controller: quillController!,
+                          isBackground: false,
+                          options: const quill.QuillToolbarColorButtonOptions(
+                            iconData: Icons.color_lens,
+                          ),
+                        ),
+                        quill.QuillToolbarColorButton(
+                          controller: quillController!,
+                          isBackground: true,
+                          options: const quill.QuillToolbarColorButtonOptions(
+                            iconData: Icons.format_color_fill,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleCheckListButton(
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleCheckListButtonOptions(
+                            iconData: Icons.check_box,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(width: 1, height: 20, color: Colors.grey[300]),
+                        const SizedBox(width: 8),
+                        // DEPOIS: Outros botões
+                        quill.QuillToolbarFontFamilyButton(
+                          controller: quillController!,
+                          options: const quill.QuillToolbarFontFamilyButtonOptions(
+                            items: {
+                              'Inter': 'Inter',
+                              'Serif': 'Serif',
+                              'Verdana': 'Verdana',
+                            },
+                          ),
+                        ),
+                        quill.QuillToolbarFontSizeButton(
+                          controller: quillController!,
+                          options: const quill.QuillToolbarFontSizeButtonOptions(),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.ol,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_list_numbered,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.ul,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_list_bulleted,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.codeBlock,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.code,
+                          ),
+                        ),
+                        quill.QuillToolbarToggleStyleButton(
+                          attribute: quill.Attribute.blockQuote,
+                          controller: quillController!,
+                          options: const quill.QuillToolbarToggleStyleButtonOptions(
+                            iconData: Icons.format_quote,
+                          ),
+                        ),
+                        quill.QuillToolbarIndentButton(
+                          controller: quillController!,
+                          isIncrease: true,
+                          options: const quill.QuillToolbarIndentButtonOptions(
+                            iconData: Icons.format_indent_increase,
+                          ),
+                        ),
+                        quill.QuillToolbarIndentButton(
+                          controller: quillController!,
+                          isIncrease: false,
+                          options: const quill.QuillToolbarIndentButtonOptions(
+                            iconData: Icons.format_indent_decrease,
+                          ),
+                        ),
+                        quill.QuillToolbarSearchButton(
+                          controller: quillController!,
+                          options: const quill.QuillToolbarSearchButtonOptions(),
+                        ),
+                        quill.QuillToolbarClearFormatButton(
+                          controller: quillController!,
+                          options: const quill.QuillToolbarClearFormatButtonOptions(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                // Botões customizados para imagens
+                IconButton(
+                  icon: const Icon(Icons.photo_library),
+                  onPressed: () => _insertImageFromGallery(),
+                  tooltip: 'Inserir imagem da galeria',
+                ),
+                IconButton(
+                  icon: const Icon(Icons.camera_alt),
+                  onPressed: () => _insertImageFromCamera(),
+                  tooltip: 'Tirar foto',
+                ),
+              ],
+            ),
+            const Divider(height: 1),
+          ],
+          
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (quillController != null)
+                    Expanded(
+                      child: quill.QuillEditor.basic(
+                        controller: quillController!,
+                        config: quill.QuillEditorConfig(
+                          padding: const EdgeInsets.all(8),
+                          embedBuilders: CustomQuillEmbedBuilder.getEditorBuilders(_imageService),
+                          customStyles: quill.DefaultStyles(
+                            paragraph: quill.DefaultTextBlockStyle(
+                              TextStyle(
+                                fontSize: 16,
+                                fontFamily: 'Inter',
+                                color: defaultTextColor,
+                              ),
+                              const quill.HorizontalSpacing(0, 0),
+                              const quill.VerticalSpacing(0, 0),
+                              const quill.VerticalSpacing(0, 0),
+                              null,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+    );
+  }
+
+  Widget _buildSearchSection() {
+    return SizedBox(
+      height: 40,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8.0),
+        child: TextField(
+          controller: tagInputController, // Reutilizar o controller existente
+          focusNode: tagFocusNode,
+          decoration: const InputDecoration(
+            hintText: 'Pesquisar no texto...',
+            hintStyle: TextStyle(fontSize: 13),
+            border: InputBorder.none,
+            isCollapsed: true,
+            contentPadding: EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+            prefixIcon: Icon(Icons.search, size: 16),
+          ),
+          style: const TextStyle(fontSize: 13),
+          textInputAction: TextInputAction.search,
+          onChanged: (value) {
+            // Começar a pesquisar após 3 letras
+            if (value.length >= 3) {
+              _searchInEditor(value);
+            }
+          },
+        ),
+      ),
+    );
+  }
+}
+

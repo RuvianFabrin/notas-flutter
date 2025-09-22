@@ -1,0 +1,123 @@
+name: gtd_plus
+description: "A modern GTD app with SQLite and alarm notifications."
+publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+ # MODIFICADO: Adicionado o novo pacote
+  awesome_notifications: ^0.10.1
+   # NOVO: Pacote para notificações nativas no Desktop (Windows, macOS, Linux)
+  local_notifier: ^0.1.6
+  # NOVO: Pacote de alarme para execução em segundo plano (Android/iOS)
+  alarm: ^5.1.4
+
+  # Local SQLite database
+  sqflite: ^2.3.3+1
+  sqflite_common_ffi: ^2.3.3 # NOVO
+  path: ^1.9.0
+
+  # NOVO: Pacote para gerenciar a janela no desktop
+  window_manager: ^0.5.1
+  
+  # Simple state management
+  provider: ^6.1.2
+  
+  # Date formatting
+  intl: ^0.20.2 
+  
+  # For stable unique IDs
+  uuid: ^4.4.0
+
+  # para editar
+  flutter_quill: ^11.4.2 # Adicione esta linha para o editor de texto
+  image_picker: ^1.2.0
+
+  quill_native_bridge: ^11.0.1
+  # --- NOVA FERRAMENTA PARA DESENHAR IMAGENS ---
+  flutter_quill_extensions: ^11.0.0
+
+  
+
+  # Rede/Sincronização
+  http: ^1.1.0
+  network_info_plus: ^4.1.0
+  shelf: ^1.4.1
+  shelf_router: ^1.1.4
+  shelf_static: ^1.1.2
+  shelf_multipart: ^2.0.1
+
+  # QR Code
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^3.5.6
+
+  # Permissões/Notificações
+  permission_handler: ^11.0.1
+  flutter_local_notifications: ^17.0.1
+
+  # Backup/Drive (opcional)  
+  shared_preferences: ^2.2.2
+
+  # NOVAS dependências para Backup OneDrive
+  workmanager: ^0.9.0            # Background tasks para backup automático
+  url_launcher: ^6.2.1           # Abrir navegador para OAuth
+  encrypt: ^5.0.1               # Criptografia opcional
+  path_provider: ^2.1.1         # Acessar diretórios do sistema
+  app_links: ^6.4.1
+  archive: ^3.4.6
+
+
+
+  cupertino_icons: ^1.0.6
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  flutter_launcher_icons: ^0.14.4
+
+dependency_overrides:
+  intl: ^0.20.2
+
+
+flutter:
+  uses-material-design: true
+
+  # Make sure to create this folder and add your alarm sound file
+  assets:
+    - assets/sounds/alarm.mp3
+    - assets/images/logo.png
+    - assets/fonts/
+
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter_18pt-Regular.ttf
+        - asset: assets/fonts/Inter_18pt-Bold.ttf
+          weight: 700
+    - family: Serif
+      fonts:
+        - asset: assets/fonts/RobotoSlab-Regular.ttf
+        - asset: assets/fonts/RobotoSlab-Bold.ttf
+          weight: 700
+    - family: Verdana
+      fonts:
+        - asset: assets/fonts/SourceSans3-Regular.ttf # Usando Inter como fallback para Verdana
+        - asset: assets/fonts/SourceSans3-Bold.ttf
+          weight: 700
+
+flutter_launcher_icons:
+  android: true
+  ios: true   
+  image_path: "assets/images/logo.png"
+  windows:
+    generate: true
+    image_path: "assets/images/logo.png"
+    icon_size: 48
+  # min_sdk_android: 21 # opcional

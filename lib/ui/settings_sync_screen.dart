@@ -1,0 +1,318 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:gtd_plus/logic/settings_service.dart';
+import 'package:provider/provider.dart';
+import 'package:app_links/app_links.dart';
+import '../data/interfaces.dart';
+import '../logic/onedrive_service.dart';
+import '../logic/backup_service.dart';
+import 'qr_code_scan_screen.dart';
+import 'qr_code_screen.dart';
+import 'onedrive_backup_screen.dart';
+import '../utils/platform_utils.dart';
+
+class SettingsSyncScreen extends StatefulWidget {
+  const SettingsSyncScreen({super.key});
+
+  @override
+  State<SettingsSyncScreen> createState() => _SettingsSyncScreenState();
+}
+
+class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
+  StreamSubscription<Uri>? _linkSubscription;
+
+  @override
+  void initState() {
+    super.initState();
+    if (PlatformUtils.isMobile()) {
+      _initAppLinks();
+    }
+  }
+
+  @override
+  void dispose() {
+    _linkSubscription?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _initAppLinks() async {
+    final appLinks = AppLinks();
+    final oneDriveService = context.read<OneDriveService>();
+    _linkSubscription = appLinks.uriLinkStream.listen((uri) {
+      if (uri.host == 'auth' && uri.queryParameters.containsKey('code')) {
+        final code = uri.queryParameters['code']!;
+        oneDriveService.handleAuthCode(code).then((success) {
+          if (mounted) {
+            _showSnackBar(
+              success ? 'OneDrive conectado com sucesso!' : 'Falha ao obter token.',
+              isError: !success,
+            );
+            if(success) {
+               context.read<BackupService>().performBackup();
+            }
+          }
+        });
+      }
+    });
+  }
+
+  void _showSnackBar(String message, {bool isError = false}) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: isError ? Theme.of(context).colorScheme.error : Colors.green,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    print('🔧 SETTINGS_SYNC: Construindo SettingsSyncScreen...');
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Configurações e Sincronização'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (PlatformUtils.isDesktop() || PlatformUtils.isMobile())
+            _buildPcSyncSection(context),
+          const SizedBox(height: 24),
+          if (PlatformUtils.isMobile())
+            _buildOneDriveBackupSection(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPcSyncSection(BuildContext context) {
+    final syncService = context.watch<ISyncService>();
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Sincronização PC-Android', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 16),
+            if (syncService.isSyncing)
+              const Center(child: CircularProgressIndicator())
+            else if (PlatformUtils.isDesktop())
+              _buildDesktopSyncUI(syncService)
+            else if (PlatformUtils.isMobile())
+              _buildMobileSyncUI(syncService),
+            const SizedBox(height: 16),
+            const Divider(),
+            const SizedBox(height: 10),
+            if (PlatformUtils.isDesktop()) _buildAutoStartServerSwitch(syncService),
+            if (PlatformUtils.isMobile()) _buildAutoConnectSwitch(syncService),
+            _buildAutoSyncOnSaveSwitch(syncService),
+          ],
+        ),
+      ),
+    );
+  }
+  
+  Widget _buildAutoStartServerSwitch(ISyncService syncService) {
+    final settings = context.read<SettingsService>();
+    return FutureBuilder<bool>(
+      future: settings.getAutoStartServer(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) return const SizedBox.shrink();
+        return SwitchListTile(
+          title: const Text('Iniciar servidor automaticamente'),
+          subtitle: const Text('O servidor será iniciado automaticamente quando o aplicativo for aberto no Windows.'),
+          value: snapshot.data!,
+          onChanged: (value) async {
+            await settings.setAutoStartServer(value);
+            if (mounted) {
+              setState(() {});
+              
+              // Se ativou a opção e o servidor não está rodando, iniciar agora
+              if (value && !syncService.isServerRunning) {
+                await syncService.startServer();
+                if (mounted && syncService.isServerRunning) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('✅ Servidor iniciado automaticamente!'),
+                      backgroundColor: Colors.green,
+                    ),
+                  );
+                }
+              }
+            }
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildAutoConnectSwitch(ISyncService syncService) {
+    return FutureBuilder<bool>(
+      future: syncService.getAutoConnectOnConnect(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+        return SwitchListTile(
+          title: const Text('Conectar ao último PC automaticamente'),
+          value: snapshot.data!,
+          onChanged: (value) {
+            syncService.setAutoConnectOnConnect(value);
+          },
+        );
+      },
+    );
+  }
+  
+  Widget _buildAutoSyncOnSaveSwitch(ISyncService syncService) {
+    return FutureBuilder<bool>(
+      future: syncService.getAutoSyncOnSave(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) return const SizedBox.shrink();
+        return SwitchListTile(
+          title: const Text('Sincronizar ao salvar'),
+          subtitle: const Text('Sincroniza automaticamente após qualquer alteração.'),
+          value: snapshot.data!,
+          onChanged: (value) {
+            syncService.setAutoSyncOnSave(value);
+          },
+        );
+      },
+    );
+  }
+
+
+  Widget _buildDesktopSyncUI(ISyncService sync) {
+    if (sync.isServerRunning) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('Servidor ativo. Use o app Android para escanear o QR Code.'),
+          const SizedBox(height: 8),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.qr_code),
+            onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const QrCodeScreen())),
+            label: const Text('Mostrar QR Code'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.stop),
+            onPressed: sync.stopServer,
+            label: const Text('Parar Servidor'),
+            style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+          )
+        ],
+      );
+    }
+    return ElevatedButton.icon(
+      icon: const Icon(Icons.play_arrow),
+      onPressed: sync.startServer,
+      label: const Text('Iniciar Servidor'),
+    );
+  }
+
+  Widget _buildMobileSyncUI(ISyncService sync) {
+    if (sync.isConnected) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('Conectado a: ${sync.connectedServerIp}'),
+          const SizedBox(height: 8),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.sync),
+            onPressed: sync.performSync,
+            label: const Text('Sincronizar Agora'),
+          ),
+           const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.close),
+            onPressed: sync.disconnect,
+            label: const Text('Desconectar'),
+             style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+          )
+        ],
+      );
+    }
+    return ElevatedButton.icon(
+      icon: const Icon(Icons.qr_code_scanner),
+      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const QrCodeScanScreen())),
+      label: const Text('Conectar ao PC (Escanear QR)'),
+    );
+  }
+
+  Widget _buildOneDriveBackupSection() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Backup (OneDrive)', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 16),
+            Consumer2<OneDriveService, BackupService>(
+              builder: (context, oneDrive, backup, child) {
+                 if (oneDrive.isAuthenticating || backup.isBackingUp) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (oneDrive.isAuthenticated) {
+                  return _buildOneDriveUI(oneDrive, backup);
+                }
+                return ElevatedButton.icon(
+                   icon: const Icon(Icons.login),
+                  onPressed: oneDrive.authenticate,
+                  label: const Text('Conectar com OneDrive'),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+  
+  Widget _buildOneDriveUI(OneDriveService oneDrive, BackupService backup) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Conectado como: ${oneDrive.userEmail ?? '...'}'),
+        const SizedBox(height: 16),
+        ElevatedButton.icon(
+          icon: const Icon(Icons.backup),
+          onPressed: () async {
+            final result = await backup.performBackup();
+             if(mounted) {
+                _showSnackBar(result.message, isError: !result.success);
+            }
+          },
+          label: const Text('Fazer Backup Agora'),
+        ),
+        const SizedBox(height: 8),
+        ElevatedButton.icon(
+          icon: const Icon(Icons.cloud_sync),
+          onPressed: () {
+            print('🔄 LOG: Navegando para OneDriveBackupScreen...');
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (context) => const OneDriveBackupScreen(),
+              ),
+            );
+          },
+          label: const Text('Gerenciar Backups'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.blue.shade100,
+            foregroundColor: Colors.blue.shade800,
+          ),
+        ),
+         const SizedBox(height: 8),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.logout),
+          onPressed: oneDrive.logout,
+          label: const Text('Desconectar'),
+          style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+        ),
+      ],
+    );
+  }
+}
+
