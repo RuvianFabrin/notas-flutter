@@ -15,7 +15,7 @@ class OneDriveService extends ChangeNotifier {
   static const String _clientId = 'a9dfff66-7489-4c30-bfb5-24141cd5d92f';
   static const String _redirectUri = 'msauth://com.example.notas_sync/auth';
   static const String _scope = 'files.readwrite offline_access';
-  static const String _folderName = 'GTD_Plus_Backups';
+  static const String _folderName = 'backup_notas_sync';
   static const String _imagesFolderName = 'gtd_images';
 
   String? _accessToken;
@@ -46,6 +46,7 @@ class OneDriveService extends ChangeNotifier {
     
     if (_isTokenValid()) {
       _isAuthenticated = true;
+      print('🔐 ONEDRIVE: Token válido carregado! isAuthenticated = $_isAuthenticated, userEmail = $_userEmail');
       notifyListeners();
     } else if (_refreshToken != null) {
       await _refreshAccessToken();
@@ -103,6 +104,9 @@ class OneDriveService extends ChangeNotifier {
         await _saveTokens();
         await _getUserInfo();
         _isAuthenticated = true;
+        print('🔐 ONEDRIVE: Autenticação bem-sucedida! isAuthenticated = $_isAuthenticated, userEmail = $_userEmail');
+        notifyListeners(); // Notificar imediatamente após autenticar
+        print('🔐 ONEDRIVE: notifyListeners() chamado após autenticação bem-sucedida');
         return true;
       }
       return false;

@@ -190,10 +190,16 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       builder: (BuildContext context) {
         return Container(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
+          padding: const EdgeInsets.only(
+            top: 16, 
+            bottom: 80, // 80px para Android navigation bar + margem extra
+            left: 0, 
+            right: 0
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
               // Status de sincronização no topo do menu (clicável para QR Code)
               ListTile(
                 leading: const SyncStatusIcon(),
@@ -284,7 +290,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   },
                 ),
               ],
-            ],
+              ],
+            ),
           ),
         );
       },

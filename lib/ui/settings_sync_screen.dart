@@ -42,13 +42,25 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
       if (uri.host == 'auth' && uri.queryParameters.containsKey('code')) {
         final code = uri.queryParameters['code']!;
         oneDriveService.handleAuthCode(code).then((success) {
+          print('🔧 SETTINGS_SYNC: handleAuthCode resultado: $success');
           if (mounted) {
             _showSnackBar(
               success ? 'OneDrive conectado com sucesso!' : 'Falha ao obter token.',
               isError: !success,
             );
             if(success) {
-               context.read<BackupService>().performBackup();
+              print('🔧 SETTINGS_SYNC: Iniciando backup automático após autenticação');
+              final oneDriveService2 = context.read<OneDriveService>();
+              final backupService = context.read<BackupService>();
+              print('🔧 SETTINGS_SYNC: Estados após sucesso - OneDrive isAuthenticated: ${oneDriveService2.isAuthenticated}, Backup isBackingUp: ${backupService.isBackingUp}');
+              
+              // Pequeno delay para garantir que o estado foi atualizado
+              Future.delayed(const Duration(milliseconds: 100), () {
+                if (mounted) {
+                  setState(() {}); // Força rebuild da UI
+                  backupService.performBackup();
+                }
+              });
             }
           }
         });
@@ -251,12 +263,19 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
             const SizedBox(height: 16),
             Consumer2<OneDriveService, BackupService>(
               builder: (context, oneDrive, backup, child) {
-                 if (oneDrive.isAuthenticating || backup.isBackingUp) {
+                print('🔧 SETTINGS_SYNC: Consumer builder - isAuthenticated: ${oneDrive.isAuthenticated}, isAuthenticating: ${oneDrive.isAuthenticating}, isBackingUp: ${backup.isBackingUp}');
+                
+                if (oneDrive.isAuthenticating || backup.isBackingUp) {
+                  print('🔧 SETTINGS_SYNC: Mostrando CircularProgressIndicator');
                   return const Center(child: CircularProgressIndicator());
                 }
+                
                 if (oneDrive.isAuthenticated) {
+                  print('🔧 SETTINGS_SYNC: Usuário autenticado, mostrando UI do OneDrive');
                   return _buildOneDriveUI(oneDrive, backup);
                 }
+                
+                print('🔧 SETTINGS_SYNC: Usuário não autenticado, mostrando botão de login');
                 return ElevatedButton.icon(
                    icon: const Icon(Icons.login),
                   onPressed: oneDrive.authenticate,
@@ -271,6 +290,7 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
   }
   
   Widget _buildOneDriveUI(OneDriveService oneDrive, BackupService backup) {
+    print('🔧 SETTINGS_SYNC: Construindo _buildOneDriveUI - userEmail: ${oneDrive.userEmail}');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

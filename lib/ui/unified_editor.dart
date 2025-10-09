@@ -11,6 +11,7 @@ import '../logic/gtd_service.dart';
 import '../logic/image_service.dart';
 import '../logic/custom_image_embed_builder.dart';
 import '../logic/quill_image_service.dart';
+import '../logic/quill_scroll_fix.dart';
 
 class UnifiedEditor extends StatefulWidget {
   final Entity entity;
@@ -45,6 +46,7 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   late QuillImageService _quillImageService;
   
   Timer? _autoSaveTimer;
+  late ScrollController _editorScrollController;
 
   @override
   void initState() {
@@ -62,6 +64,9 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     _imageService = context.read<ImageService>();
     _quillImageService = QuillImageService(_imageService);
     
+    // Criar ScrollController customizado para melhor comportamento com imagens
+    _editorScrollController = QuillScrollFix.createImageAwareScrollController();
+    
     initializeQuillController();
     final service = context.read<GtdService>();
     allAvailableTags = service.allTags.toList();
@@ -69,25 +74,38 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     titleController.addListener(onChanged);
     quillController?.addListener(onChanged);
     
-    // Migrar imagens se necessário (executar após o build)
+    // Configurar foco inicial no editor após o build
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _migrateImagesIfNeeded();
+      _requestEditorFocus();
     });
   }
 
   void onChanged() {
+    // Debounce mais longo para reduzir verificações durante digitação
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 300), () {
+      if (mounted) {
+        _checkChanges();
+      }
+    });
+  }
+  
+  Timer? _debounceTimer;
+  
+  void _checkChanges() {
     final isTitleChanged = titleController.text != _initialEntity.title;
     final isQuillChanged = quillController != null &&
         jsonEncode(quillController!.document.toDelta().toJson()) != _initialEntity.description;
     final areTagsChanged = !listEquals(tags, _initialEntity.tags);
 
-    print('🔄 OnChanged - Tags atuais: $tags, Tags iniciais: \\${_initialEntity.tags}, Tags mudaram: $areTagsChanged');
-
     final currentChanges = isTitleChanged || isQuillChanged || areTagsChanged;
     if (currentChanges != hasChanges) {
-      setState(() {
-        hasChanges = currentChanges;
-      });
+      if (mounted) {
+        setState(() {
+          hasChanges = currentChanges;
+        });
+      }
     }
     if (currentChanges) {
       _startAutoSaveTimer();
@@ -98,7 +116,7 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
 
   void _startAutoSaveTimer() {
   _autoSaveTimer?.cancel();
-  _autoSaveTimer = Timer(const Duration(seconds: 4), () {
+  _autoSaveTimer = Timer(const Duration(seconds: 2), () {
       if (hasChanges && !isSaving) {
         // Dispara o save em paralelo, sem await
         saveChanges();
@@ -109,6 +127,50 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   void _cancelAutoSaveTimer() {
     _autoSaveTimer?.cancel();
     _autoSaveTimer = null;
+  }
+  
+  // Método para dar foco inicial ao editor
+  void _requestEditorFocus() {
+    if (mounted && editorFocusNode.canRequestFocus) {
+      Future.delayed(const Duration(milliseconds: 100), () {
+        if (mounted) {
+          editorFocusNode.requestFocus();
+          // Posicionar o cursor no final do texto se houver conteúdo
+          if (quillController != null && quillController!.document.length > 1) {
+            final length = quillController!.document.length - 1;
+            quillController!.updateSelection(
+              TextSelection.collapsed(offset: length),
+              quill.ChangeSource.local,
+            );
+          }
+        }
+      });
+    }
+  }
+  
+  // Método para manter foco durante operações assíncronas
+  void _preserveFocus(VoidCallback operation) {
+    final hadFocus = editorFocusNode.hasFocus;
+    final cursorPosition = quillController?.selection;
+    
+    operation();
+    
+    // Só restaura foco se realmente perdeu e não estava fazendo scroll
+    if (hadFocus && mounted) {
+      Future.delayed(const Duration(milliseconds: 100), () {
+        if (mounted && !editorFocusNode.hasFocus && !isSaving) {
+          editorFocusNode.requestFocus();
+          
+          // Restaura posição do cursor se ainda é válida
+          if (cursorPosition != null && quillController != null) {
+            quillController!.updateSelection(
+              cursorPosition, 
+              quill.ChangeSource.local
+            );
+          }
+        }
+      });
+    }
   }
 
   @override
@@ -123,8 +185,11 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     titleController.dispose();
     tagInputController.dispose();
     tagFocusNode.dispose();
+    editorFocusNode.dispose();
+    _editorScrollController.dispose();
     quillController?.dispose();
     _cancelAutoSaveTimer();
+    _debounceTimer?.cancel();
     super.dispose();
   }
 
@@ -149,57 +214,66 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     }
     
     quillController?.addListener(onChanged);
+    
+    // Aplicar fix suave para problemas de scroll com imagens
+    if (quillController != null) {
+      QuillScrollFix.preventImageScrollJump(quillController!, _editorScrollController);
+    }
   }
 
   Future<void> saveChanges() async {
     if (isSaving || !hasChanges) return;
 
-    // Dispara o save em paralelo, sem bloquear a edição
-    isSaving = true;
-    final currentTags = List<String>.from(tags);
-    final currentTitle = titleController.text;
-    final currentTypeValue = currentType;
-    final currentDescription = quillController != null
-        ? jsonEncode(quillController!.document.toDelta().toJson())
-        : _initialEntity.description;
+    // Preservar foco durante a operação de save
+    _preserveFocus(() {
+      // Dispara o save em paralelo, sem bloquear a edição
+      isSaving = true;
+      final currentTags = List<String>.from(tags);
+      final currentTitle = titleController.text;
+      final currentTypeValue = currentType;
+      final currentDescription = quillController != null
+          ? jsonEncode(quillController!.document.toDelta().toJson())
+          : _initialEntity.description;
 
-    // Processar tags antes de salvar (em paralelo)
-    _syncTagsWithQuillContent();
+      // Processar tags antes de salvar (em paralelo)
+      _syncTagsWithQuillContent();
 
-    Future(() async {
-      final service = context.read<GtdService>();
-      final messenger = ScaffoldMessenger.of(context);
+      // Executar save em background sem perder foco
+      Future(() async {
+        final service = context.read<GtdService>();
+        final messenger = ScaffoldMessenger.of(context);
 
-      final updatedEntity = _initialEntity.copyWith(
-        title: currentTitle,
-        description: currentDescription,
-        type: currentTypeValue,
-        tags: currentTags,
-      );
-
-      print('💾 Salvando entidade com tags: \\${updatedEntity.tags}');
-
-      if (widget.isNewItem) {
-        await service.createEntity(updatedEntity);
-        _initialEntity = updatedEntity;
-      } else {
-        await service.updateEntity(updatedEntity);
-        _initialEntity = updatedEntity;
-      }
-
-      if (mounted) {
-        setState(() {
-          isSaving = false;
-          hasChanges = false;
-        });
-        _cancelAutoSaveTimer();
-        messenger.showSnackBar(
-          const SnackBar(
-            content: Text('Salvo com sucesso!'),
-            duration: Duration(seconds: 2),
-          ),
+        final updatedEntity = _initialEntity.copyWith(
+          title: currentTitle,
+          description: currentDescription,
+          type: currentTypeValue,
+          tags: currentTags,
         );
-      }
+
+        print('💾 Salvando entidade com tags: \\${updatedEntity.tags}');
+
+        if (widget.isNewItem) {
+          await service.createEntity(updatedEntity);
+          _initialEntity = updatedEntity;
+        } else {
+          await service.updateEntity(updatedEntity);
+          _initialEntity = updatedEntity;
+        }
+
+        if (mounted) {
+          setState(() {
+            isSaving = false;
+            hasChanges = false;
+          });
+          _cancelAutoSaveTimer();
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text('Salvo com sucesso!'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+        }
+      });
     });
   }
 
@@ -722,17 +796,36 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
           
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16.0),
+              padding: const EdgeInsets.only(
+                left: 16.0, 
+                right: 16.0, 
+                bottom: 25.0, // Margem inferior para Android navigation bar
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (quillController != null)
                     Expanded(
-                      child: quill.QuillEditor.basic(
+                      child: quill.QuillEditor(
                         controller: quillController!,
+                        focusNode: editorFocusNode,
+                        scrollController: _editorScrollController,
                         config: quill.QuillEditorConfig(
+                          autoFocus: true,
                           padding: const EdgeInsets.all(8),
                           embedBuilders: CustomQuillEmbedBuilder.getEditorBuilders(_imageService),
+                          scrollable: true,
+                          // Configurações para melhorar estabilidade com imagens
+                          scrollBottomInset: 0,
+                          scrollPhysics: const ClampingScrollPhysics(),
+                          // Configuração para manter foco quando clica fora
+                          onTapOutside: (event, focusNode) {
+                            // Só remove foco se clicou verdadeiramente fora do editor
+                            // Não remove foco durante operações de save ou outras operações internas
+                            if (!isSaving) {
+                              focusNode.unfocus();
+                            }
+                          },
                           customStyles: quill.DefaultStyles(
                             paragraph: quill.DefaultTextBlockStyle(
                               TextStyle(
@@ -746,8 +839,8 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
                               null,
                             ),
                           ),
-              contextMenuBuilder: (context, state) =>
-                buildCustomQuillContextMenu(context, state),
+                          contextMenuBuilder: (context, state) =>
+                            buildCustomQuillContextMenu(context, state),
                         ),
                       ),
                     ),

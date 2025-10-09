@@ -2,13 +2,16 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
-import 'package:path/path.dart' as p;
 import 'image_service.dart';
 
 /// Custom embed builder para FlutterQuill que resolve caminhos de imagem
-/// baseado na plataforma atual (Windows/Android)
+/// baseado na plataforma atual (Windows/Android) com cache para performance
 class CustomImageEmbedBuilder extends EmbedBuilder {
   final ImageService _imageService;
+  
+  // Cache para evitar resolução repetida de imagens
+  static final Map<String, String> _pathCache = {};
+  static final Map<String, bool> _existsCache = {};
 
   CustomImageEmbedBuilder(this._imageService);
 
@@ -26,12 +29,25 @@ class CustomImageEmbedBuilder extends EmbedBuilder {
     
     // Se imageData é apenas o nome do arquivo (novo formato)
     if (imageData is String && !imageData.contains('/') && !imageData.contains('\\')) {
-      debugPrint('🖼️ CUSTOM_IMAGE_BUILDER: Resolvendo imagem UUID: $imageData');
+      // Verificar cache primeiro para evitar rebuilds
+      if (_pathCache.containsKey(imageData) && _existsCache.containsKey(imageData)) {
+        final cachedPath = _pathCache[imageData]!;
+        final cachedExists = _existsCache[imageData]!;
+        
+        if (cachedExists) {
+          return _buildImageWidget(context, cachedPath, readOnly);
+        } else {
+          return _buildErrorWidget('Arquivo não existe: $imageData', Colors.orange);
+        }
+      }
+      
+      // Só debug na primeira resolução
+      debugPrint('🖼️ CUSTOM_IMAGE_BUILDER: Resolvendo imagem UUID (primeira vez): $imageData');
+      
       return FutureBuilder<String>(
-        future: _imageService.getImagePath(imageData),
+        future: _resolveAndCacheImagePath(imageData),
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
-            debugPrint('🔄 CUSTOM_IMAGE_BUILDER: Aguardando resolução do caminho para: $imageData');
             return const Center(
               child: SizedBox(
                 width: 20,
@@ -42,173 +58,103 @@ class CustomImageEmbedBuilder extends EmbedBuilder {
           }
           
           if (snapshot.hasError || !snapshot.hasData) {
-            debugPrint('❌ CUSTOM_IMAGE_BUILDER: Erro ao resolver caminho para $imageData: ${snapshot.error}');
-            return Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: Colors.red.shade100,
-                border: Border.all(color: Colors.red),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.broken_image, color: Colors.red),
-                  const SizedBox(width: 8),
-                  Text('Imagem não encontrada: $imageData'),
-                ],
-              ),
-            );
+            return _buildErrorWidget('Imagem não encontrada: $imageData', Colors.red);
           }
           
           final imagePath = snapshot.data!;
-          final imageFile = File(imagePath);
-          debugPrint('✅ CUSTOM_IMAGE_BUILDER: Caminho resolvido para $imageData: $imagePath');
-          
-          return FutureBuilder<bool>(
-            future: imageFile.exists(),
-            builder: (context, existsSnapshot) {
-              if (existsSnapshot.connectionState == ConnectionState.waiting) {
-                return const CircularProgressIndicator();
-              }
-              
-              if (existsSnapshot.data != true) {
-                debugPrint('❌ CUSTOM_IMAGE_BUILDER: Arquivo não existe no caminho: $imagePath');
-                return Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Colors.orange.shade100,
-                    border: Border.all(color: Colors.orange),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.image_not_supported, color: Colors.orange),
-                      const SizedBox(width: 8),
-                      Text('Arquivo não existe: $imageData'),
-                    ],
-                  ),
-                );
-              }
-              
-              return GestureDetector(
-                onTap: readOnly ? null : () => _showImageDialog(context, imagePath),
-                child: Container(
-                  margin: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(
-                    border: Border.all(color: Colors.grey.shade300),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Image.file(
-                      imageFile,
-                      fit: BoxFit.contain,
-                      errorBuilder: (context, error, stackTrace) {
-                        return Container(
-                          padding: const EdgeInsets.all(8),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.error, color: Colors.red),
-                              Text('Erro ao carregar: $imageData'),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              );
-            },
-          );
+          return _buildImageWidget(context, imagePath, readOnly);
         },
       );
     }
     
-    // Formato antigo (caminho completo) - manter compatibilidade
-    else if (imageData is String) {
-      final imageFile = File(imageData);
-      return FutureBuilder<bool>(
-        future: imageFile.exists(),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const CircularProgressIndicator();
-          }
-          
-          if (snapshot.data != true) {
-            // Tentar extrair o nome do arquivo e usar o novo sistema
-            final fileName = p.basename(imageData);
-            return FutureBuilder<String>(
-              future: _imageService.getImagePath(fileName),
-              builder: (context, pathSnapshot) {
-                if (pathSnapshot.hasData) {
-                  final newImageFile = File(pathSnapshot.data!);
-                  return FutureBuilder<bool>(
-                    future: newImageFile.exists(),
-                    builder: (context, existsSnapshot) {
-                      if (existsSnapshot.data == true) {
-                        return Image.file(newImageFile);
-                      }
-                      return Container(
-                        padding: const EdgeInsets.all(8),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.broken_image, color: Colors.red),
-                            Text('Imagem não encontrada: $fileName'),
-                          ],
-                        ),
-                      );
-                    },
-                  );
-                }
-                return Container(
-                  padding: const EdgeInsets.all(8),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.broken_image, color: Colors.red),
-                      Text('Imagem não encontrada: ${p.basename(imageData)}'),
-                    ],
-                  ),
-                );
-              },
-            );
-          }
-          
-          return GestureDetector(
-            onTap: readOnly ? null : () => _showImageDialog(context, imageData),
-            child: Container(
-              margin: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.grey.shade300),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.file(imageFile, fit: BoxFit.contain),
-              ),
-            ),
-          );
-        },
-      );
-    }
+    // Formato legado com caminho completo
+    final imagePath = imageData.toString();
+    final imageFile = File(imagePath);
     
-    // Fallback para outros tipos de dados
+    return FutureBuilder<bool>(
+      future: imageFile.exists(),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const CircularProgressIndicator();
+        }
+        
+        if (snapshot.data != true) {
+          return _buildErrorWidget('Arquivo não existe: $imagePath', Colors.orange);
+        }
+        
+        return _buildImageWidget(context, imagePath, readOnly);
+      },
+    );
+  }
+
+  // Método para resolver e cachear caminho da imagem
+  Future<String> _resolveAndCacheImagePath(String imageData) async {
+    try {
+      final path = await _imageService.getImagePath(imageData);
+      final file = File(path);
+      final exists = await file.exists();
+      
+      // Cache dos resultados
+      _pathCache[imageData] = path;
+      _existsCache[imageData] = exists;
+      
+      if (!exists) {
+        throw Exception('Arquivo não existe: $path');
+      }
+      
+      return path;
+    } catch (e) {
+      // Cache do erro também
+      _existsCache[imageData] = false;
+      throw e;
+    }
+  }
+  
+  // Widget para exibir erro
+  Widget _buildErrorWidget(String message, Color color) {
     return Container(
       padding: const EdgeInsets.all(8),
-      child: const Column(
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.1),
+        border: Border.all(color: color),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.error, color: Colors.red),
-          Text('Formato de imagem não suportado'),
+          Icon(Icons.broken_image, color: color),
+          const SizedBox(width: 8),
+          Flexible(child: Text(message, style: TextStyle(color: color))),
         ],
       ),
     );
   }
+  
+  // Widget para exibir imagem
+  Widget _buildImageWidget(BuildContext context, String imagePath, bool readOnly) {
+    return GestureDetector(
+      onTap: readOnly ? null : () => _showImageDialog(context, imagePath),
+      child: Container(
+        margin: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          border: Border.all(color: Colors.grey.shade300),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.file(
+            File(imagePath),
+            fit: BoxFit.contain,
+            errorBuilder: (context, error, stackTrace) {
+              return _buildErrorWidget('Erro ao carregar imagem', Colors.red);
+            },
+          ),
+        ),
+      ),
+    );
+  }
 
+  // Diálogo para visualizar imagem em tamanho maior
   void _showImageDialog(BuildContext context, String imagePath) {
     showDialog(
       context: context,
@@ -216,15 +162,33 @@ class CustomImageEmbedBuilder extends EmbedBuilder {
         backgroundColor: Colors.transparent,
         child: Stack(
           children: [
+            GestureDetector(
+              onTap: () => Navigator.of(context).pop(),
+              child: Container(
+                width: double.infinity,
+                height: double.infinity,
+                color: Colors.black.withOpacity(0.7),
+              ),
+            ),
             Center(
-              child: Image.file(
-                File(imagePath),
-                fit: BoxFit.contain,
+              child: Container(
+                margin: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.file(
+                    File(imagePath),
+                    fit: BoxFit.contain,
+                  ),
+                ),
               ),
             ),
             Positioned(
-              top: 10,
-              right: 10,
+              top: 40,
+              right: 40,
               child: IconButton(
                 icon: const Icon(Icons.close, color: Colors.white, size: 30),
                 onPressed: () => Navigator.of(context).pop(),
@@ -247,5 +211,11 @@ class CustomQuillEmbedBuilder {
       CustomImageEmbedBuilder(imageService),
       // Adicione outros embeds personalizados aqui se necessário
     ];
+  }
+  
+  /// Limpa o cache de imagens (útil quando imagens são movidas/deletadas)
+  static void clearCache() {
+    CustomImageEmbedBuilder._pathCache.clear();
+    CustomImageEmbedBuilder._existsCache.clear();
   }
 }
