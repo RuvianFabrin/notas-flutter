@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Name=Notas Sync
+Comment=Aplicativo de anotações
+Exec=/home/ru/Documentos/AppsFlutter/notas_sync/build/linux/x64/release/bundle/notas_sync
+Icon=/home/ru/Documentos/AppsFlutter/notas_sync/assets/images/logo.png
+Terminal=false
+Type=Application
+Categories=Utility;
