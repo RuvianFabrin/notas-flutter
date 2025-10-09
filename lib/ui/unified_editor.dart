@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -31,6 +32,7 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   late List<String> tags;
   late TextEditingController tagInputController;
   final FocusNode tagFocusNode = FocusNode();
+  final FocusNode editorFocusNode = FocusNode();
   List<String> allAvailableTags = [];
   quill.QuillController? quillController;
   bool isSaving = false;
@@ -42,8 +44,7 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   late ImageService _imageService;
   late QuillImageService _quillImageService;
   
-
-
+  Timer? _autoSaveTimer;
 
   @override
   void initState() {
@@ -80,57 +81,50 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
         jsonEncode(quillController!.document.toDelta().toJson()) != _initialEntity.description;
     final areTagsChanged = !listEquals(tags, _initialEntity.tags);
 
-    print('🔄 OnChanged - Tags atuais: $tags, Tags iniciais: ${_initialEntity.tags}, Tags mudaram: $areTagsChanged');
+    print('🔄 OnChanged - Tags atuais: $tags, Tags iniciais: \\${_initialEntity.tags}, Tags mudaram: $areTagsChanged');
 
     final currentChanges = isTitleChanged || isQuillChanged || areTagsChanged;
-    
     if (currentChanges != hasChanges) {
       setState(() {
         hasChanges = currentChanges;
       });
-      
-      // Auto-salvamento removido
+    }
+    if (currentChanges) {
+      _startAutoSaveTimer();
+    } else {
+      _cancelAutoSaveTimer();
     }
   }
-  
-  Future<void> _migrateImagesIfNeeded() async {
-    if (_quillImageService.needsMigration(_initialEntity.description)) {
-      try {
-        final migratedDescription = await _quillImageService.migrateDescription(_initialEntity.description);
-        if (migratedDescription != null && migratedDescription != _initialEntity.description) {
-          // Atualizar o controller com a descrição migrada
-          if (quillController != null) {
-            quillController!.dispose();
-          }
-          
-          final doc = quill.Document.fromJson(jsonDecode(migratedDescription));
-          quillController = quill.QuillController(
-            document: doc,
-            selection: const TextSelection.collapsed(offset: 0),
-          );
-          quillController?.addListener(onChanged);
-          
-          // Marcar como alterado para salvar a migração
-          setState(() {
-            hasChanges = true;
-          });
-          
-          debugPrint('✅ Imagens migradas com sucesso no editor');
-        }
-      } catch (e) {
-        debugPrint('❌ Erro na migração de imagens: $e');
+
+  void _startAutoSaveTimer() {
+  _autoSaveTimer?.cancel();
+  _autoSaveTimer = Timer(const Duration(seconds: 4), () {
+      if (hasChanges && !isSaving) {
+        // Dispara o save em paralelo, sem await
+        saveChanges();
       }
-    }
+    });
+  }
+
+  void _cancelAutoSaveTimer() {
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = null;
   }
 
   @override
   void dispose() {
     titleController.removeListener(onChanged);
     quillController?.removeListener(onChanged);
+    // Salvar alterações pendentes ao fechar a tela
+    if (hasChanges && !isSaving) {
+      // O save é disparado, mas não aguardamos o término para não travar o dispose
+      saveChanges();
+    }
     titleController.dispose();
     tagInputController.dispose();
     tagFocusNode.dispose();
     quillController?.dispose();
+    _cancelAutoSaveTimer();
     super.dispose();
   }
 
@@ -160,52 +154,53 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   Future<void> saveChanges() async {
     if (isSaving || !hasChanges) return;
 
-    setState(() {
-      isSaving = true;
-    });
-
-    // Processar tags antes de salvar
-    _syncTagsWithQuillContent();
-
-    final service = context.read<GtdService>();
-    final messenger = ScaffoldMessenger.of(context);
-
-    final description = quillController != null
+    // Dispara o save em paralelo, sem bloquear a edição
+    isSaving = true;
+    final currentTags = List<String>.from(tags);
+    final currentTitle = titleController.text;
+    final currentTypeValue = currentType;
+    final currentDescription = quillController != null
         ? jsonEncode(quillController!.document.toDelta().toJson())
         : _initialEntity.description;
 
-    final updatedEntity = _initialEntity.copyWith(
-      title: titleController.text,
-      description: description,
-      type: currentType,
-      tags: tags,
-    );
+    // Processar tags antes de salvar (em paralelo)
+    _syncTagsWithQuillContent();
 
-    print('💾 Salvando entidade com tags: ${updatedEntity.tags}');
+    Future(() async {
+      final service = context.read<GtdService>();
+      final messenger = ScaffoldMessenger.of(context);
 
-    if (widget.isNewItem) {
-      await service.createEntity(updatedEntity);
-      // Atualiza a entidade inicial para refletir o novo item salvo
-      _initialEntity = updatedEntity;
-    } else {
-      await service.updateEntity(updatedEntity);
-       _initialEntity = updatedEntity;
-    }
-
-    if (mounted) {
-      setState(() {
-        isSaving = false;
-        hasChanges = false;
-      });
-
-      // ALTERADO: Mostra um snackbar em vez de sair da tela
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Salvo com sucesso!'),
-          duration: Duration(seconds: 2),
-        ),
+      final updatedEntity = _initialEntity.copyWith(
+        title: currentTitle,
+        description: currentDescription,
+        type: currentTypeValue,
+        tags: currentTags,
       );
-    }
+
+      print('💾 Salvando entidade com tags: \\${updatedEntity.tags}');
+
+      if (widget.isNewItem) {
+        await service.createEntity(updatedEntity);
+        _initialEntity = updatedEntity;
+      } else {
+        await service.updateEntity(updatedEntity);
+        _initialEntity = updatedEntity;
+      }
+
+      if (mounted) {
+        setState(() {
+          isSaving = false;
+          hasChanges = false;
+        });
+        _cancelAutoSaveTimer();
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text('Salvo com sucesso!'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    });
   }
 
   void deleteItem() async {
@@ -272,6 +267,37 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
       tags.remove(tag);
       onChanged();
     });
+  }
+  
+  // Restauração: Migração de imagens se necessário
+  Future<void> _migrateImagesIfNeeded() async {
+    if (_quillImageService.needsMigration(_initialEntity.description)) {
+      try {
+        final migratedDescription = await _quillImageService.migrateDescription(_initialEntity.description);
+        if (migratedDescription != null && migratedDescription != _initialEntity.description) {
+          // Atualizar o controller com a descrição migrada
+          if (quillController != null) {
+            quillController!.dispose();
+          }
+          
+          final doc = quill.Document.fromJson(jsonDecode(migratedDescription));
+          quillController = quill.QuillController(
+            document: doc,
+            selection: const TextSelection.collapsed(offset: 0),
+          );
+          quillController?.addListener(onChanged);
+          
+          // Marcar como alterado para salvar a migração
+          setState(() {
+            hasChanges = true;
+          });
+          
+          debugPrint('✅ Imagens migradas com sucesso no editor');
+        }
+      } catch (e) {
+        debugPrint('❌ Erro na migração de imagens: $e');
+      }
+    }
   }
   
 
@@ -373,6 +399,148 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     }
   }
 
+  // Menu flutuante customizado para o QuillEditor
+  Widget buildCustomQuillContextMenu(BuildContext context, dynamic state) {
+    if (!Platform.isAndroid) {
+      return const SizedBox.shrink();
+    }
+    final anchors = state.contextMenuAnchors;
+    int lineNumber = 1;
+    if (quillController != null && quillController!.selection.isValid) {
+      final selection = quillController!.selection;
+      final plainText = quillController!.document.toPlainText();
+      final before = plainText.substring(0, selection.baseOffset.clamp(0, plainText.length));
+      lineNumber = '\n'.allMatches(before).length + 1;
+    }
+    final double offsetY = (lineNumber <= 3) ? 100 : -1;
+    final customAnchors = TextSelectionToolbarAnchors(
+      primaryAnchor: anchors.primaryAnchor + Offset(0, offsetY),
+      secondaryAnchor: anchors.secondaryAnchor != null
+          ? anchors.secondaryAnchor! + Offset(0, offsetY)
+          : null,
+    );
+    return AdaptiveTextSelectionToolbar(
+      anchors: customAnchors,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 1),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(10),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withOpacity(0.08),
+                blurRadius: 8,
+              ),
+            ],
+          ),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Negrito (toggle)
+                IconButton(
+                  icon: const Icon(Icons.format_bold, size: 20),
+                  tooltip: 'Negrito',
+                  onPressed: () {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && selection.isValid && !selection.isCollapsed) {
+                      final attrs = quillController!.getSelectionStyle().attributes;
+                      final isBold = attrs.containsKey(quill.Attribute.bold.key);
+                      quillController!.formatSelection(isBold ? quill.Attribute.clone(quill.Attribute.bold, null) : quill.Attribute.bold);
+                    }
+                  },
+                ),
+                // Itálico (toggle)
+                IconButton(
+                  icon: const Icon(Icons.format_italic, size: 20),
+                  tooltip: 'Itálico',
+                  onPressed: () {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && selection.isValid && !selection.isCollapsed) {
+                      final attrs = quillController!.getSelectionStyle().attributes;
+                      final isItalic = attrs.containsKey(quill.Attribute.italic.key);
+                      quillController!.formatSelection(isItalic ? quill.Attribute.clone(quill.Attribute.italic, null) : quill.Attribute.italic);
+                    }
+                  },
+                ),
+                // Sublinhado (toggle)
+                IconButton(
+                  icon: const Icon(Icons.format_underlined, size: 20),
+                  tooltip: 'Sublinhado',
+                  onPressed: () {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && selection.isValid && !selection.isCollapsed) {
+                      final attrs = quillController!.getSelectionStyle().attributes;
+                      final isUnderline = attrs.containsKey(quill.Attribute.underline.key);
+                      quillController!.formatSelection(isUnderline ? quill.Attribute.clone(quill.Attribute.underline, null) : quill.Attribute.underline);
+                    }
+                  },
+                ),
+                // Copiar
+                IconButton(
+                  icon: const Icon(Icons.copy, size: 20),
+                  tooltip: 'Copiar',
+                  onPressed: () async {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && selection.isValid && !selection.isCollapsed) {
+                      final selectedText = quillController!.document.getPlainText(selection.start, selection.end - selection.start);
+                      await Clipboard.setData(ClipboardData(text: selectedText));
+                    }
+                  },
+                ),
+                // Colar
+                IconButton(
+                  icon: const Icon(Icons.paste, size: 20),
+                  tooltip: 'Colar',
+                  onPressed: () async {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final data = await Clipboard.getData('text/plain');
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && data?.text != null) {
+                      quillController!.replaceText(selection.start, selection.end - selection.start, data!.text!, TextSelection.collapsed(offset: selection.start + data.text!.length));
+                    }
+                  },
+                ),
+                // Recortar
+                IconButton(
+                  icon: const Icon(Icons.cut, size: 20),
+                  tooltip: 'Recortar',
+                  onPressed: () async {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    final selection = quillController?.selection;
+                    if (quillController != null && selection != null && selection.isValid && !selection.isCollapsed) {
+                      final selectedText = quillController!.document.getPlainText(selection.start, selection.end - selection.start);
+                      await Clipboard.setData(ClipboardData(text: selectedText));
+                      quillController!.replaceText(selection.start, selection.end - selection.start, '', TextSelection.collapsed(offset: selection.start));
+                    }
+                  },
+                ),
+                // Selecionar tudo
+                IconButton(
+                  icon: const Icon(Icons.select_all, size: 20),
+                  tooltip: 'Selecionar tudo',
+                  onPressed: () {
+                    FocusScope.of(context).requestFocus(editorFocusNode);
+                    if (quillController != null) {
+                      final len = quillController!.document.length;
+                      quillController!.updateSelection(TextSelection(baseOffset: 0, extentOffset: len), quill.ChangeSource.local);
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final defaultTextColor = Theme.of(context).textTheme.bodyMedium?.color;
@@ -381,12 +549,10 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
       canPop: false,
       onPopInvoked: (didPop) async {
         if (didPop) return;
-        
         // Salvar se houver mudanças antes de sair
         if (hasChanges && !isSaving) {
           await saveChanges();
         }
-        
         if (context.mounted) {
           Navigator.of(context).pop();
         }
@@ -406,8 +572,10 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
                   ),
                 )
               : IconButton(
-                  icon: const Icon(Icons.save),
-                  color: hasChanges ? Theme.of(context).colorScheme.primary : Colors.grey,
+                  icon: hasChanges
+                      ? const Icon(Icons.save)
+                      : const Icon(Icons.check, color: Colors.green),
+                  color: hasChanges ? Theme.of(context).colorScheme.primary : Colors.green,
                   onPressed: hasChanges ? saveChanges : null,
                 ),
         ],
@@ -578,6 +746,8 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
                               null,
                             ),
                           ),
+              contextMenuBuilder: (context, state) =>
+                buildCustomQuillContextMenu(context, state),
                         ),
                       ),
                     ),
