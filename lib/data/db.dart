@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 class DatabaseHelper {
   // Tornando o nome da base de dados uma constante pública
   static const databaseName = "notas_sync.db";
-  static const _databaseVersion =
+  static const databaseVersion =
       13; // INCREMENTADO: Para adicionar colunas de proteção
 
   static const entitiesTable = 'entities';
@@ -29,11 +29,41 @@ class DatabaseHelper {
     return await openDatabase(path);
   }
 
+  /// Usa uma conexão separada da do app, para a tarefa em segundo plano.
+  ///
+  /// Abre sem informar a versão, porque a atualização da estrutura trava o
+  /// banco. Devolve false se não há banco ou se ele precisa ser atualizado: o
+  /// app faz isso quando for aberto.
+  Future<bool> openSeparateConnection() async {
+    final path = await databasePath;
+    if (!await databaseExists(path)) return false;
+    final db = await openDatabase(path, singleInstance: false);
+    if (await db.getVersion() != databaseVersion) {
+      await db.close();
+      return false;
+    }
+    _database = db;
+    return true;
+  }
+
+  Future<void> closeSeparateConnection() async {
+    await _database?.close();
+    _database = null;
+  }
+
+  /// Cria um banco novo e vazio, com a estrutura atual.
+  Future<Database> createAt(String path) => openDatabase(
+        path,
+        version: databaseVersion,
+        onCreate: _onCreate,
+        singleInstance: false,
+      );
+
   _initDatabase() async {
     String path = await databasePath;
     return await openDatabase(
       path,
-      version: _databaseVersion,
+      version: databaseVersion,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );

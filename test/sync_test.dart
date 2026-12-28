@@ -355,6 +355,36 @@ void main() {
     });
   });
 
+  test('PC formatado recebe tudo de volta do celular', () async {
+    await phone.create(note(1, 'um'));
+    await phone.create(note(2, 'dois'));
+    expect(await connect(), isTrue);
+    await client.performSync();
+    await expectBoth(['um', 'dois']);
+
+    await pc.replaceAll((entities: [], bases: {}));
+    await client.performSync();
+    await expectBoth(['um', 'dois']);
+  });
+
+  test('backup antigo recuperado no celular recebe o que há de novo no PC',
+      () async {
+    await phone.create(note(1, 'antiga'));
+    expect(await connect(), isTrue);
+    await client.performSync();
+    final backup = '${pcImages.parent.path}/backup.db';
+    await phone.exportTo(backup);
+
+    await edit(pc, 1, 'nova');
+    await pc.create(note(2, 'criada depois'));
+    await client.performSync();
+    await phone.replaceAll(await GtdRepository.readBackup(backup));
+    expect(await texts(phone), ['antiga']);
+
+    await client.performSync();
+    await expectBoth(['nova', 'criada depois']); // sem cópia de conflito
+  });
+
   test('cópia mantém senha, tags e texto simples de notas antigas', () {
     final old = Entity(
       id: 5,

@@ -1,22 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
+import 'dart:io' show SocketException;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-import 'package:archive/archive_io.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../data/db.dart';
+import 'backup_archive.dart';
+import 'settings_service.dart';
 
 class OneDriveService extends ChangeNotifier {
   static const String _clientId = 'a9dfff66-7489-4c30-bfb5-24141cd5d92f';
   static const String _redirectUri = 'msauth://com.ruvian.notas/auth';
   static const String _scope = 'files.readwrite offline_access';
   static const String _folderName = 'backup_notas_sync';
-  static const String _imagesFolderName = 'gtd_images';
 
   String? _accessToken;
   String? _refreshToken;
@@ -30,20 +27,33 @@ class OneDriveService extends ChangeNotifier {
   bool get isAuthenticating => _isAuthenticating;
   String? get userEmail => _userEmail;
 
+  /// Termina quando o acesso guardado foi carregado.
+  late final Future<void> ready = _loadTokens();
+
+  /// Se há uma conta conectada, mesmo sem internet agora.
+  bool get hasAccount => _isAuthenticated || _refreshToken != null;
+
+  // A Microsoft recusou o acesso guardado: só entrando de novo
+  bool _loginExpired = false;
+
   OneDriveService() {
-    _loadTokens();
+    ready;
+  }
+
+  void _readTokens(SharedPreferences prefs) {
+    _accessToken = prefs.getString('onedrive_access_token');
+    _refreshToken = prefs.getString('onedrive_refresh_token');
+    final expiryMs = prefs.getInt('onedrive_token_expiry');
+    _tokenExpiry = expiryMs == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(expiryMs);
+    _userEmail = prefs.getString('onedrive_user_email');
   }
 
   Future<void> _loadTokens() async {
     final prefs = await SharedPreferences.getInstance();
-    _accessToken = prefs.getString('onedrive_access_token');
-    _refreshToken = prefs.getString('onedrive_refresh_token');
-    final expiryMs = prefs.getInt('onedrive_token_expiry');
-    if (expiryMs != null) {
-      _tokenExpiry = DateTime.fromMillisecondsSinceEpoch(expiryMs);
-    }
-    _userEmail = prefs.getString('onedrive_user_email');
-    
+    _readTokens(prefs);
+
     if (_isTokenValid()) {
       _isAuthenticated = true;
       print('🔐 ONEDRIVE: Token válido carregado! isAuthenticated = $_isAuthenticated, userEmail = $_userEmail');
@@ -117,26 +127,44 @@ class OneDriveService extends ChangeNotifier {
   }
 
   Future<bool> _refreshAccessToken() async {
-    if (_refreshToken == null) return false;
     try {
+      // O app e a tarefa em segundo plano renovam o acesso cada um por si:
+      // aproveita o que o outro já tiver guardado
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      _readTokens(prefs);
+      if (_isTokenValid()) {
+        _isAuthenticated = true;
+        notifyListeners();
+        return true;
+      }
+      if (_refreshToken == null) return false;
+
       final response = await http.post(
         Uri.parse('https://login.microsoftonline.com/consumers/oauth2/v2.0/token'),
         headers: {'Content-Type': 'application/x-www-form-urlencoded'},
         body: {'client_id': _clientId, 'scope': _scope, 'refresh_token': _refreshToken!, 'grant_type': 'refresh_token'},
-      );
+      ).timeout(const Duration(seconds: 30));
+      _loginExpired = response.statusCode == 400 || response.statusCode == 401;
       if (response.statusCode == 200) {
+        await prefs.reload();
+        if (prefs.getString('onedrive_refresh_token') == null) {
+          // A pessoa desconectou enquanto o acesso era renovado
+          _readTokens(prefs);
+          return false;
+        }
         final data = jsonDecode(response.body);
         _accessToken = data['access_token'];
         if (data['refresh_token'] != null) _refreshToken = data['refresh_token'];
         _tokenExpiry = DateTime.now().add(Duration(seconds: data['expires_in']));
         await _saveTokens();
         _isAuthenticated = true;
-        await _getUserInfo();
+        if (_userEmail == null) await _getUserInfo();
         notifyListeners();
         return true;
       }
     } catch (e) {
-      //
+      debugPrint('❌ Acesso ao OneDrive não renovado: $e');
     }
     return false;
   }
@@ -159,6 +187,7 @@ class OneDriveService extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    await SettingsService().forgetBackups();
     _accessToken = null;
     _refreshToken = null;
     _tokenExpiry = null;
@@ -184,54 +213,38 @@ class OneDriveService extends ChangeNotifier {
     return _accessToken != null && _tokenExpiry != null && _tokenExpiry!.isAfter(DateTime.now().add(const Duration(minutes: 5)));
   }
 
-  Future<Directory> get _imagesDir async {
-    final appDir = await getApplicationDocumentsDirectory();
-    final dir = Directory(p.join(appDir.path, _imagesFolderName));
-    if (!await dir.exists()) await dir.create(recursive: true);
-    return dir;
+  /// Envia um backup já pronto e confere se chegou inteiro.
+  /// Devolve o nome com que ficou guardado.
+  Future<String> upload(Uint8List bytes) async {
+    await _requireToken();
+    final name = 'backup_${DateTime.now().millisecondsSinceEpoch}.zip';
+    final response = await http.put(
+      Uri.parse('https://graph.microsoft.com/v1.0/me/drive/root:/$_folderName/$name:/content'),
+      headers: {'Authorization': 'Bearer $_accessToken', 'Content-Type': 'application/zip'},
+      body: bytes,
+    ).timeout(const Duration(minutes: 8));
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      debugPrint('❌ Falha no upload: ${response.statusCode}');
+      if (response.statusCode == 507) {
+        throw const BackupException('O OneDrive está sem espaço.');
+      }
+      if (response.statusCode >= 500 || response.statusCode == 429) {
+        throw const SocketException('OneDrive indisponível');
+      }
+      throw BackupException('O OneDrive recusou o backup (erro ${response.statusCode}).');
+    }
+    if (jsonDecode(response.body)['size'] != bytes.length) {
+      throw const BackupException('O backup não chegou inteiro ao OneDrive. Tente de novo.');
+    }
+    return name;
   }
 
-  Future<bool> backupData() async {
-    if (!_isTokenValid()) {
-        if(!await _refreshAccessToken()) return false;
+  Future<void> _requireToken() async {
+    if (_isTokenValid() || await _refreshAccessToken()) return;
+    if (_refreshToken == null || _loginExpired) {
+      throw const BackupException('Abra o app e entre no OneDrive de novo.');
     }
-    
-    try {
-      final dbPath = await DatabaseHelper.instance.databasePath;
-      final databaseFile = File(dbPath);
-      final imagesDir = await _imagesDir;
-
-      final tempDir = await getTemporaryDirectory();
-      final zipFilePath = p.join(tempDir.path, 'backup_${DateTime.now().millisecondsSinceEpoch}.zip');
-      
-      var encoder = ZipFileEncoder();
-      encoder.create(zipFilePath);
-      encoder.addFile(databaseFile, p.basename(databaseFile.path));
-      if (await imagesDir.exists()) {
-        encoder.addDirectory(imagesDir, includeDirName: true);
-      }
-      encoder.close();
-
-      final zipFile = File(zipFilePath);
-      final fileBytes = await zipFile.readAsBytes();
-      final fileName = p.basename(zipFile.path);
-
-      final uri = Uri.parse('https://graph.microsoft.com/v1.0/me/drive/root:/$_folderName/$fileName:/content');
-      final response = await http.put(
-        uri,
-        headers: {'Authorization': 'Bearer $_accessToken', 'Content-Type': 'application/zip'},
-        body: fileBytes,
-      );
-
-      await zipFile.delete();
-      debugPrint(response.statusCode == 201 || response.statusCode == 200 
-          ? '✅ Backup enviado para OneDrive com sucesso!' 
-          : '❌ Falha no upload: ${response.statusCode}');
-      return response.statusCode == 201 || response.statusCode == 200;
-    } catch (e) {
-      debugPrint('❌ Exceção no backup do OneDrive: $e');
-      return false;
-    }
+    throw const SocketException('OneDrive fora de alcance');
   }
 
   // NOVO: Listar backups disponíveis no OneDrive
@@ -254,7 +267,7 @@ class OneDriveService extends ChangeNotifier {
             .map((file) => BackupFile(
                   name: file['name'],
                   size: file['size'],
-                  dateCreated: DateTime.parse(file['createdDateTime']),
+                  dateCreated: DateTime.parse(file['createdDateTime']).toLocal(),
                   downloadUrl: file['@microsoft.graph.downloadUrl'],
                 ))
             .toList();
@@ -273,71 +286,18 @@ class OneDriveService extends ChangeNotifier {
     }
   }
 
-  // NOVO: Restaurar backup do OneDrive
-  Future<bool> restoreData(BackupFile backupFile) async {
-    if (!_isTokenValid()) {
-      if (!await _refreshAccessToken()) return false;
+  /// Baixa um backup, sem alterar nada no aparelho.
+  Future<Uint8List> download(BackupFile backupFile) async {
+    final response = await http.get(Uri.parse(backupFile.downloadUrl));
+    if (response.statusCode != 200) {
+      debugPrint('❌ Erro ao baixar backup: ${response.statusCode}');
+      throw const BackupException(
+          'Não foi possível baixar o backup. Atualize a lista e tente de novo.');
     }
-
-    try {
-      debugPrint('📥 Baixando backup: ${backupFile.name}');
-      
-      // Baixa o arquivo zip
-      final response = await http.get(Uri.parse(backupFile.downloadUrl));
-      if (response.statusCode != 200) {
-        debugPrint('❌ Erro ao baixar backup: ${response.statusCode}');
-        return false;
-      }
-
-      // Salva o arquivo temporariamente
-      final tempDir = await getTemporaryDirectory();
-      final zipFile = File(p.join(tempDir.path, backupFile.name));
-      await zipFile.writeAsBytes(response.bodyBytes);
-      debugPrint('💾 Backup baixado: ${zipFile.path}');
-
-      // Extrai o arquivo zip
-      final archive = ZipDecoder().decodeBytes(zipFile.readAsBytesSync());
-      
-      // Restaura o banco de dados
-      final dbPath = await DatabaseHelper.instance.databasePath;
-      final databaseFile = File(dbPath);
-      
-      for (final file in archive) {
-        if (file.name.endsWith('.db')) {
-          debugPrint('📊 Restaurando banco de dados...');
-          if (await databaseFile.exists()) {
-            await databaseFile.delete();
-          }
-          await databaseFile.writeAsBytes(file.content as List<int>);
-          debugPrint('✅ Banco de dados restaurado');
-        }
-      }
-
-      // Restaura as imagens
-      final imagesDir = await _imagesDir;
-      if (await imagesDir.exists()) {
-        await imagesDir.delete(recursive: true);
-      }
-      await imagesDir.create(recursive: true);
-
-      for (final file in archive) {
-        if (file.isFile && file.name.contains(_imagesFolderName)) {
-          final fileName = p.basename(file.name);
-          final imageFile = File(p.join(imagesDir.path, fileName));
-          await imageFile.writeAsBytes(file.content as List<int>);
-          debugPrint('🖼️ Imagem restaurada: $fileName');
-        }
-      }
-
-      // Limpa arquivo temporário
-      await zipFile.delete();
-      debugPrint('✅ Restore concluído com sucesso!');
-      return true;
-
-    } catch (e) {
-      debugPrint('❌ Exceção no restore: $e');
-      return false;
+    if (response.bodyBytes.length != backupFile.size) {
+      throw const BackupException('O backup não baixou inteiro. Tente de novo.');
     }
+    return response.bodyBytes;
   }
 
   /// Delete um arquivo no OneDrive

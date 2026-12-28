@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart';
@@ -65,7 +66,6 @@ void main() async {
   if (Platform.isAndroid || Platform.isIOS) {
     await Workmanager().initialize(
       callbackDispatcher, // importado de auto_backup_service.dart
-      isInDebugMode: true, // Para debug usar true
     );
     print('✅ MAIN: Workmanager inicializado para background tasks');
   } else {
@@ -86,7 +86,7 @@ void main() async {
     settingsService,
     backupService,
     oneDriveService,
-    notificationService,
+    NotificationService.showBackupAlert,
   );
   final gtdService = GtdService(
       repository: gtdRepository,
@@ -95,6 +95,7 @@ void main() async {
 
   // Mostra na tela o que chegar pela sincronização
   syncService.onEntitiesChanged = gtdService.loadAllData;
+  backupService.onRestored = gtdService.loadAllData;
 
   // Traz a janela para a frente quando um celular pede para conectar
   if (PlatformUtils.isDesktop()) {
@@ -149,13 +150,8 @@ void main() async {
   }
 
   // --- Inicialização do Backup Automático ---
-  print('💾 MAIN: Inicializando backup automático...');
-  try {
-    await autoBackupService.initialize();
-    print('✅ MAIN: Backup automático inicializado');
-  } catch (e) {
-    print('❌ MAIN: Erro na inicialização do backup automático: $e');
-  }
+  // Sem esperar: um backup atrasado não deve segurar a abertura do app
+  unawaited(autoBackupService.initialize());
 
   // --- Configuração do Deep Link para OneDrive ---
   print('🔗 ONEDRIVE: Configurando listener de deep links...');
@@ -288,6 +284,7 @@ class _GtdAppState extends State<GtdApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       context.read<ISyncService>().onAppOpened();
+      context.read<AutoBackupService>().onAppOpened();
     } else if (state == AppLifecycleState.paused) {
       context.read<ISyncService>().onAppHidden();
     }

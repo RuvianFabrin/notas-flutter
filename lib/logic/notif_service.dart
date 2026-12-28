@@ -7,27 +7,57 @@ import '../data/interfaces.dart';
 import '../data/models.dart';
 
 class NotificationService implements INotificationService {
+  /// Cria os canais do Android. Também é usado com o app fechado.
+  static Future<void> initChannels() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    await AwesomeNotifications().initialize(
+      null,
+      [
+        NotificationChannel(
+          channelKey: 'alarm_channel',
+          channelName: 'Alarmes',
+          channelDescription: 'Canal para notificações de alarme com som.',
+          defaultColor: Colors.blue,
+          ledColor: Colors.white,
+          importance: NotificationImportance.Max,
+          channelShowBadge: true,
+          locked: true,
+          defaultRingtoneType: DefaultRingtoneType.Notification,
+          playSound: true,
+        ),
+        // Separado e silencioso: a falha costuma ser de madrugada
+        NotificationChannel(
+          channelKey: 'backup_channel',
+          channelName: 'Backup',
+          channelDescription: 'Avisa quando o backup das notas não foi feito.',
+          defaultColor: Colors.blue,
+          importance: NotificationImportance.Low,
+          playSound: false,
+          enableVibration: false,
+        ),
+      ],
+    );
+  }
+
+  static Future<void> showBackupAlert(String title, String body) async {
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      await LocalNotification(title: title, body: body).show();
+      return;
+    }
+    await AwesomeNotifications().createNotification(
+      content: NotificationContent(
+        id: 47970, // fixo: um aviso novo substitui o anterior
+        channelKey: 'backup_channel',
+        title: title,
+        body: body,
+      ),
+    );
+  }
+
   @override
   Future<void> init() async {
     if (Platform.isAndroid || Platform.isIOS) {
-      await AwesomeNotifications().initialize(
-        null,
-        [
-          NotificationChannel(
-            channelKey: 'alarm_channel',
-            channelName: 'Alarmes',
-            channelDescription: 'Canal para notificações de alarme com som.',
-            defaultColor: Colors.blue,
-            ledColor: Colors.white,
-            importance: NotificationImportance.Max,
-            channelShowBadge: true,
-            locked: true,
-            defaultRingtoneType: DefaultRingtoneType.Notification,
-            playSound: true,
-          ),
-        ],
-        debug: true,
-      );
+      await initChannels();
       Alarm.ringStream.stream.listen((alarmSettings) {
         _showAlarmNotification(alarmSettings);
       });

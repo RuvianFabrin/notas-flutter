@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../logic/onedrive_service.dart';
 import '../logic/backup_service.dart';
-import '../logic/gtd_service.dart';
 import '../logic/auto_backup_service.dart';
 import 'auto_backup_settings_screen.dart';
 
@@ -81,7 +80,8 @@ class _OneDriveBackupScreenState extends State<OneDriveBackupScreen> {
         title: const Text('Confirmar Restauração'),
         content: Text(
           'Tem certeza que deseja restaurar o backup de ${backupFile.formattedDate}?\n\n'
-          'ATENÇÃO: Todos os dados atuais serão substituídos!',
+          'As notas deste aparelho serão trocadas pelas do backup. '
+          'Se o arquivo estiver com defeito, nada muda.',
         ),
         actions: [
           TextButton(
@@ -110,14 +110,6 @@ class _OneDriveBackupScreenState extends State<OneDriveBackupScreen> {
             backgroundColor: result.success ? Colors.green : Colors.red,
           ),
         );
-        if (result.success) {
-          print('🔄 ONEDRIVE: Restauração bem-sucedida, recarregando dados...');
-          // Recarrega dados após restauração
-          await context.read<GtdService>().loadAllData();
-          print('🔄 ONEDRIVE: Dados recarregados após restauração');
-        } else {
-          print('🔄 ONEDRIVE: Restauração falhou');
-        }
       }
     } else {
       print('🔄 ONEDRIVE: Usuário cancelou a restauração');
@@ -176,7 +168,7 @@ class _OneDriveBackupScreenState extends State<OneDriveBackupScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '✅ Backup automático (2h da manhã)\n'
+                    '✅ Backup automático, no Android mesmo com o app fechado\n'
                     '✅ Frequência: Diário, Semanal, Mensal\n'
                     '✅ Manter 5 backups automáticos\n'
                     '✅ Restaurar qualquer backup\n'
@@ -345,11 +337,18 @@ class _OneDriveBackupScreenState extends State<OneDriveBackupScreen> {
                         if (autoBackupService.lastBackupTime != null) ...[
                           const SizedBox(height: 4),
                           Text(
-                            'Último backup: ${_formatDate(autoBackupService.lastBackupTime!)}',
+                            'Último backup: ${formatBackupDate(autoBackupService.lastBackupTime!)}',
                             style: TextStyle(
                               fontSize: 12,
                               color: Colors.grey[600],
                             ),
+                          ),
+                        ],
+                        if (autoBackupService.lastError != null) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Última tentativa falhou: ${autoBackupService.lastError}',
+                            style: TextStyle(fontSize: 12, color: Colors.red[700]),
                           ),
                         ],
                       ],
@@ -556,7 +555,4 @@ class _OneDriveBackupScreenState extends State<OneDriveBackupScreen> {
     );
   }
 
-  String _formatDate(DateTime date) {
-    return '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year} ${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
-  }
 }

@@ -1,317 +1,247 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:ui' show DartPluginRegistrant;
+
 import 'package:flutter/foundation.dart';
 import 'package:workmanager/workmanager.dart';
-import 'settings_service.dart';
-import 'backup_service.dart';
-import 'onedrive_service.dart';
-import 'notif_service.dart';
 
-/// Callback para executar em background (funciona com app fechado)
+import '../data/db.dart';
+import '../data/repo.dart';
+import 'backup_service.dart';
+import 'notif_service.dart';
+import 'onedrive_service.dart';
+import 'settings_service.dart';
+
+const _taskId = 'auto_backup_check';
+
+/// Mostra um aviso ao usuário.
+typedef Notify = Future<void> Function(String title, String body);
+
+/// Ponto de entrada do Android com o app fechado.
 @pragma('vm:entry-point')
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
-    debugPrint('🕒 BACKGROUND: Executando task: $task');
-    
     try {
-      if (task == 'checkBackupTask') {
-        // Aqui executaria a lógica de backup em background
-        // Nota: Em background, precisamos recriar os serviços
-        debugPrint('🕒 BACKGROUND: Verificando se precisa fazer backup...');
-        
-        // TODO: Implementar backup em background
-        // Por enquanto, apenas registra que a task foi executada
-        debugPrint('✅ BACKGROUND: Task executada com sucesso');
-        return Future.value(true);
-      }
+      DartPluginRegistrant.ensureInitialized();
+      await NotificationService.initChannels();
+      await runBackgroundBackup(NotificationService.showBackupAlert);
     } catch (e) {
-      debugPrint('❌ BACKGROUND: Erro na task: $e');
-      return Future.value(false);
+      debugPrint('❌ BACKGROUND: $e');
     }
-    
-    return Future.value(false);
+    // Falhas são tentadas na próxima hora; repetir antes só gastaria bateria
+    return true;
   });
 }
 
+/// Faz o backup, se estiver na hora, sem depender da tela do app.
+Future<void> runBackgroundBackup(Notify notify,
+    {DateTime Function() now = DateTime.now}) async {
+  final settings = SettingsService();
+  if (!await settings.getAutoBackupEnabled()) return;
+
+  // Conexão própria: o app pode estar aberto usando o mesmo banco
+  if (!await DatabaseHelper.instance.openSeparateConnection()) return;
+  final oneDrive = OneDriveService();
+  try {
+    await oneDrive.ready;
+    final backup =
+        BackupService(oneDrive, GtdRepository(), settings: settings, now: now);
+    await AutoBackupService(settings, backup, oneDrive, notify, now: now)
+        .runIfDue();
+  } finally {
+    await DatabaseHelper.instance.closeSeparateConnection();
+  }
+}
+
 enum BackupFrequency {
-  daily('daily', 'Diário'),
-  weekly('weekly', 'Semanal'),
-  monthly('monthly', 'Mensal');
-  
-  const BackupFrequency(this.value, this.displayName);
+  daily('daily', 'Diário', 1),
+  weekly('weekly', 'Semanal', 7),
+  monthly('monthly', 'Mensal', 30);
+
+  const BackupFrequency(this.value, this.displayName, this.days);
   final String value;
   final String displayName;
-  
+  final int days;
+
   static BackupFrequency fromString(String value) {
     return BackupFrequency.values.firstWhere(
       (freq) => freq.value == value,
       orElse: () => BackupFrequency.daily,
     );
   }
+
+  /// Primeiro horário escolhido depois de [last], respeitando a frequência.
+  DateTime nextAfter(DateTime last, int minutesFromMidnight) {
+    DateTime at(int day) => DateTime(last.year, last.month, day,
+        minutesFromMidnight ~/ 60, minutesFromMidnight % 60);
+    final today = at(last.day);
+    final first = today.isAfter(last) ? last.day : last.day + 1;
+    return at(first + days - 1);
+  }
 }
 
+/// Decide quando fazer o backup automático. O Android não garante hora exata,
+/// então a pergunta não é "são 2h?", e sim "o backup está atrasado?".
 class AutoBackupService extends ChangeNotifier {
-  final SettingsService _settingsService;
-  final BackupService _backupService;
-  final OneDriveService _oneDriveService;
-  final NotificationService _notificationService;
-  
-  Timer? _checkTimer;
-  DateTime? _lastBackupTime;
-  bool _isInitialized = false;
-  
   AutoBackupService(
-    this._settingsService,
-    this._backupService,
-    this._oneDriveService,
-    this._notificationService,
-  );
-
-  bool get isInitialized => _isInitialized;
-  DateTime? get lastBackupTime => _lastBackupTime;
-
-  /// Inicializa o serviço de backup automático
-  Future<void> initialize() async {
-    if (_isInitialized) return;
-    
-    debugPrint('🕒 AUTO_BACKUP: Inicializando serviço de backup automático...');
-    
-    // Verifica se deve fazer backup na inicialização
-    await _checkAndPerformBackup();
-    
-    // Configura timer para verificar a cada hora (quando app está aberto)
-    _checkTimer = Timer.periodic(
-      const Duration(hours: 1), 
-      (_) => _checkAndPerformBackup(),
-    );
-    
-    // Configura task em background para funcionar com app fechado
-    await _scheduleBackgroundTask();
-    
-    _isInitialized = true;
-    debugPrint('✅ AUTO_BACKUP: Serviço inicializado com sucesso');
-    notifyListeners();
+      this._settings, this._backup, this._oneDrive, this._notify,
+      {DateTime Function() now = DateTime.now})
+      : _now = now {
+    _backup.addListener(_load);
   }
 
-  /// Para o serviço de backup automático
+  final SettingsService _settings;
+  final BackupService _backup;
+  final OneDriveService _oneDrive;
+  final Notify _notify;
+  final DateTime Function() _now;
+
+  static const _alertPause = Duration(days: 1);
+  static const _tolerance = Duration(days: 2);
+
+  Timer? _checkTimer;
+  Future<void>? _running;
+  BackupStatus _status = const BackupStatus();
+  bool _isDisposed = false;
+
+  DateTime? get lastBackupTime => _status.time;
+
+  /// Motivo da última falha, ou null se o último backup deu certo.
+  String? get lastError => _status.error;
+
+  Future<void> initialize() async {
+    _checkTimer ??=
+        Timer.periodic(const Duration(hours: 1), (_) => runIfDue());
+    await updateSchedule();
+    await _oneDrive.ready;
+    await runIfDue();
+  }
+
+  /// O app voltou para a tela: mostra o que foi feito enquanto estava fechado.
+  Future<void> onAppOpened() async {
+    await _load();
+    await runIfDue();
+  }
+
+  @override
   void dispose() {
+    _isDisposed = true;
     _checkTimer?.cancel();
-    _checkTimer = null;
-    
-    // Cancela tasks em background (só mobile)
-    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
-      Workmanager().cancelAll();
-    }
-    
-    _isInitialized = false;
+    _backup.removeListener(_load);
     super.dispose();
   }
 
-  /// Verifica se deve realizar backup e executa se necessário
-  Future<void> _checkAndPerformBackup() async {
+  Future<void> _load() async {
+    _status = await _settings.getBackupStatus();
+    if (!_isDisposed) notifyListeners();
+  }
+
+  /// Agenda no Android, sem reiniciar a contagem de um agendamento existente.
+  Future<void> updateSchedule() async {
+    if (!Platform.isAndroid) return;
     try {
-      final isEnabled = await _settingsService.getAutoBackupEnabled();
-      if (!isEnabled) {
-        debugPrint('🕒 AUTO_BACKUP: Backup automático desabilitado');
+      if (!await _settings.getAutoBackupEnabled()) {
+        await Workmanager().cancelByUniqueName(_taskId);
         return;
       }
-
-      if (!_oneDriveService.isAuthenticated) {
-        debugPrint('🕒 AUTO_BACKUP: OneDrive não autenticado, pulando backup');
-        return;
-      }
-
-      final shouldBackup = await _shouldPerformBackup();
-      if (!shouldBackup) {
-        debugPrint('🕒 AUTO_BACKUP: Não é hora do backup ainda');
-        return;
-      }
-
-      debugPrint('🕒 AUTO_BACKUP: Realizando backup automático...');
-      await _performAutomaticBackup();
-      
-    } catch (e) {
-      debugPrint('❌ AUTO_BACKUP: Erro na verificação: $e');
-    }
-  }
-
-  /// Determina se deve realizar backup baseado na configuração e último backup
-  Future<bool> _shouldPerformBackup() async {
-    final now = DateTime.now();
-    final backupTime = await _settingsService.getAutoBackupTime();
-    final frequency = await _settingsService.getAutoBackupFrequency();
-    
-    // Verifica se está na hora certa (2h da manhã por padrão)
-    final backupHour = backupTime ~/ 60;
-    
-    // Janela de 1 hora para o backup (entre 2:00 e 3:00 por exemplo)
-    if (now.hour < backupHour || now.hour >= backupHour + 1) {
-      return false;
-    }
-
-    // Se nunca fez backup, fazer agora
-    if (_lastBackupTime == null) {
-      return true;
-    }
-
-    final frequencyEnum = BackupFrequency.fromString(frequency);
-    final timeSinceLastBackup = now.difference(_lastBackupTime!);
-
-    switch (frequencyEnum) {
-      case BackupFrequency.daily:
-        return timeSinceLastBackup.inDays >= 1;
-      case BackupFrequency.weekly:
-        return timeSinceLastBackup.inDays >= 7;
-      case BackupFrequency.monthly:
-        return timeSinceLastBackup.inDays >= 30;
-    }
-  }
-
-  /// Executa o backup automático
-  Future<void> _performAutomaticBackup() async {
-    try {
-      debugPrint('💾 AUTO_BACKUP: Iniciando backup automático...');
-      
-      final result = await _backupService.performBackup();
-      
-      if (result.success) {
-        _lastBackupTime = DateTime.now();
-        debugPrint('✅ AUTO_BACKUP: Backup automático realizado com sucesso');
-        
-        // Notifica o usuário sobre o sucesso
-        await _notificationService.showNotification(
-          title: 'Backup Automático',
-          body: 'Backup realizado com sucesso no OneDrive',
-        );
-        
-        // Limpa backups antigos
-        await _cleanupOldBackups();
-        
-      } else {
-        debugPrint('❌ AUTO_BACKUP: Falha no backup automático: ${result.message}');
-        
-        // Notifica sobre a falha
-        await _notificationService.showNotification(
-          title: 'Falha no Backup',
-          body: 'Erro ao realizar backup automático: ${result.message}',
-        );
-      }
-      
-      notifyListeners();
-      
-    } catch (e) {
-      debugPrint('❌ AUTO_BACKUP: Erro no backup automático: $e');
-      
-      await _notificationService.showNotification(
-        title: 'Erro no Backup',
-        body: 'Erro inesperado no backup automático',
-      );
-    }
-  }
-
-  /// Remove backups antigos, mantendo apenas os 5 mais recentes
-  Future<void> _cleanupOldBackups() async {
-    try {
-      debugPrint('🧹 AUTO_BACKUP: Limpando backups antigos...');
-      
-      final maxBackups = await _settingsService.getMaxBackups();
-      final backups = await _backupService.listBackups();
-      
-      if (backups.length <= maxBackups) {
-        debugPrint('🧹 AUTO_BACKUP: ${backups.length} backups encontrados, não precisa limpar');
-        return;
-      }
-
-      // Ordena por data (mais recente primeiro)
-      backups.sort((a, b) => b.dateCreated.compareTo(a.dateCreated));
-      
-      // Remove os backups mais antigos
-      final backupsToDelete = backups.skip(maxBackups).toList();
-      debugPrint('🧹 AUTO_BACKUP: Removendo ${backupsToDelete.length} backups antigos');
-      
-      for (final backup in backupsToDelete) {
-        try {
-          await _oneDriveService.deleteFile(backup.name);
-          debugPrint('🗑️ AUTO_BACKUP: Backup removido: ${backup.formattedDate}');
-        } catch (e) {
-          debugPrint('❌ AUTO_BACKUP: Erro ao remover backup ${backup.name}: $e');
-        }
-      }
-      
-      debugPrint('✅ AUTO_BACKUP: Limpeza de backups concluída');
-      
-    } catch (e) {
-      debugPrint('❌ AUTO_BACKUP: Erro na limpeza de backups: $e');
-    }
-  }
-
-  /// Força um backup manual (usado pelo usuário)
-  Future<BackupResult> performManualBackup() async {
-    debugPrint('👤 AUTO_BACKUP: Backup manual solicitado pelo usuário');
-    
-    final result = await _backupService.performBackup();
-    
-    if (result.success) {
-      _lastBackupTime = DateTime.now();
-      await _cleanupOldBackups();
-      notifyListeners();
-    }
-    
-    return result;
-  }
-
-  /// Retorna informações sobre o próximo backup agendado
-  Future<String> getNextBackupInfo() async {
-    final isEnabled = await _settingsService.getAutoBackupEnabled();
-    if (!isEnabled) {
-      return 'Backup automático desabilitado';
-    }
-
-    // No Windows, backup automático só funciona com app aberto
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-      return 'Windows: Backup manual disponível ou mantenha app aberto';
-    }
-
-    final backupTime = await _settingsService.getAutoBackupTime();
-    final frequency = await _settingsService.getAutoBackupFrequency();
-    final frequencyEnum = BackupFrequency.fromString(frequency);
-    
-    final backupHour = backupTime ~/ 60;
-    final backupMinute = backupTime % 60;
-    
-    final timeStr = '${backupHour.toString().padLeft(2, '0')}:${backupMinute.toString().padLeft(2, '0')}';
-    
-    return 'Mobile: ${frequencyEnum.displayName} às $timeStr (mesmo app fechado)';
-  }
-
-  /// Configura task em background que funciona mesmo com app fechado (só Android/iOS)
-  Future<void> _scheduleBackgroundTask() async {
-    // No Windows não precisa de backup em background
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-      debugPrint('💻 AUTO_BACKUP: Windows/Desktop detectado - backup manual disponível');
-      return;
-    }
-    
-    try {
-      // Cancela tasks anteriores
-      await Workmanager().cancelAll();
-      
-      debugPrint('� AUTO_BACKUP: Configurando task em background para mobile...');
-      
-      // Agenda task para verificar backup a cada hora (só mobile)
       await Workmanager().registerPeriodicTask(
-        'auto_backup_check',
+        _taskId,
         'checkBackupTask',
         frequency: const Duration(hours: 1),
-        initialDelay: const Duration(minutes: 5),
-        constraints: Constraints(
-          networkType: NetworkType.connected,
-        ),
+        existingWorkPolicy: ExistingPeriodicWorkPolicy.update,
+        constraints: Constraints(networkType: NetworkType.connected),
       );
-      
-      debugPrint('✅ AUTO_BACKUP: Task em background configurada para mobile');
     } catch (e) {
-      debugPrint('❌ AUTO_BACKUP: Erro ao configurar task em background: $e');
+      debugPrint('❌ AUTO_BACKUP: Erro ao agendar: $e');
     }
   }
+
+  /// Horário em que o próximo backup passa a ser devido, ou null se já é.
+  Future<DateTime?> _nextDue(BackupStatus status) async {
+    final last = status.checked;
+    // Nunca feito, ou o relógio do aparelho foi atrasado
+    if (last == null || last.isAfter(_now())) return null;
+    final frequency =
+        BackupFrequency.fromString(await _settings.getAutoBackupFrequency());
+    final due =
+        frequency.nextAfter(last, await _settings.getAutoBackupTime());
+    return due.isAfter(_now()) ? due : null;
+  }
+
+  /// Faz o backup se estiver ligado e atrasado. Uma execução por vez.
+  Future<void> runIfDue() =>
+      _running ??= _runIfDue().whenComplete(() => _running = null);
+
+  Future<void> _runIfDue() async {
+    try {
+      if (!await _settings.getAutoBackupEnabled()) return;
+      // Sem conta conectada não há o que fazer nem do que avisar
+      if (!_oneDrive.hasAccount) return;
+      final status = await _settings.getBackupStatus();
+      if (await _nextDue(status) != null) return;
+
+      final result = await _backup.performBackup(onlyIfChanged: true);
+      if (result.success) {
+        await _cleanupOldBackups();
+      } else {
+        await _alert(result);
+      }
+    } catch (e) {
+      debugPrint('❌ AUTO_BACKUP: $e');
+    } finally {
+      await _load();
+    }
+  }
+
+  /// Avisa no máximo uma vez por dia. Falta de internet é normal, então só
+  /// vira aviso quando o backup fica dias sem acontecer.
+  Future<void> _alert(BackupResult result) async {
+    switch (result.failure) {
+      case null || BackupFailure.empty || BackupFailure.busy:
+        return;
+      case BackupFailure.temporary:
+        final since = await _settings.getBackupFailingSince();
+        if (since == null || _now().difference(since) < _tolerance) return;
+      case BackupFailure.needsAttention:
+        break;
+    }
+    final last = await _settings.getLastBackupAlert();
+    if (last != null && _now().difference(last).abs() < _alertPause) return;
+    await _notify('O backup das notas não foi feito', result.message);
+    await _settings.setLastBackupAlert(_now());
+  }
+
+  /// Mantém só os mais recentes, entre os feitos por esta instalação. Os de
+  /// antes de formatar nunca são apagados sozinhos.
+  Future<void> _cleanupOldBackups() async {
+    final own = await _settings.getOwnBackups();
+    final keep = await _settings.getMaxBackups();
+    if (own.length <= keep) return;
+    final inCloud = {for (final b in await _backup.listBackups()) b.name};
+    for (final name in own.take(own.length - keep)) {
+      if (!inCloud.contains(name) || await _oneDrive.deleteFile(name)) {
+        await _settings.removeOwnBackup(name);
+      }
+    }
+  }
+
+  /// Situação do backup automático, em uma frase.
+  Future<String> getNextBackupInfo() async {
+    if (!await _settings.getAutoBackupEnabled()) {
+      return 'Backup automático desligado';
+    }
+    final frequency =
+        BackupFrequency.fromString(await _settings.getAutoBackupFrequency());
+    final due = await _nextDue(await _settings.getBackupStatus());
+    final where = Platform.isAndroid ? '' : ' (com o app aberto)';
+    return due == null
+        ? '${frequency.displayName}$where. Será feito assim que houver internet.'
+        : '${frequency.displayName}$where. Próximo: a partir de ${formatBackupDate(due)}.';
+  }
+}
+
+String formatBackupDate(DateTime date) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(date.day)}/${two(date.month)}/${date.year} '
+      '${two(date.hour)}:${two(date.minute)}';
 }

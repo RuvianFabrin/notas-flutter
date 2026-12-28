@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../logic/settings_service.dart';
 import '../logic/auto_backup_service.dart';
+import '../logic/notif_service.dart';
 
 class AutoBackupSettingsScreen extends StatefulWidget {
   const AutoBackupSettingsScreen({super.key});
@@ -47,6 +50,15 @@ class _AutoBackupSettingsScreenState extends State<AutoBackupSettingsScreen> {
     await settingsService.setAutoBackupFrequency(_frequency);
     await settingsService.setAutoBackupTime(_backupTime);
     await settingsService.setMaxBackups(_maxBackups);
+
+    if (!mounted) return;
+    final autoBackup = context.read<AutoBackupService>();
+    await autoBackup.updateSchedule();
+    if (_autoBackupEnabled) {
+      // Para poder avisar se o backup falhar
+      await NotificationService().requestPermissions();
+    }
+    unawaited(autoBackup.onAppOpened());
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -127,7 +139,7 @@ class _AutoBackupSettingsScreenState extends State<AutoBackupSettingsScreen> {
                   const SizedBox(height: 16),
                   SwitchListTile(
                     title: const Text('Ativar Backup Automático'),
-                    subtitle: const Text('Realiza backup automático na madrugada'),
+                    subtitle: const Text('No Android, funciona mesmo com o app fechado'),
                     value: _autoBackupEnabled,
                     onChanged: (value) {
                       setState(() {
@@ -273,10 +285,12 @@ class _AutoBackupSettingsScreenState extends State<AutoBackupSettingsScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '• O backup automático só funciona quando o OneDrive estiver conectado\n'
-                    '• Os backups são realizados no horário configurado\n'
-                    '• Backups antigos são removidos automaticamente\n'
-                    '• Você será notificado sobre o status dos backups',
+                    '• É preciso ter entrado no OneDrive neste aparelho\n'
+                    '• O backup é feito depois do horário escolhido, quando houver internet\n'
+                    '• Se nada mudou, não envia outra cópia igual\n'
+                    '• Você só é avisado se o backup falhar\n'
+                    '• Backups de antes de formatar nunca são apagados sozinhos\n'
+                    '• Se não funcionar com o app fechado, deixe o Notas "sem restrições" de bateria nas configurações do Android',
                     style: TextStyle(color: Colors.blue[800]),
                   ),
                 ],

@@ -1,69 +1,105 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import '../data/repo.dart';
+import 'backup_archive.dart';
+import 'image_service.dart';
 import 'onedrive_service.dart';
+import 'settings_service.dart';
 
 class BackupService extends ChangeNotifier {
   final OneDriveService _oneDriveService;
-  final GtdRepository _repository; // Supondo que você tenha um repositório
+  final BackupArchive _archive;
   bool _isBackingUp = false;
 
   bool get isBackingUp => _isBackingUp;
 
-  BackupService(this._oneDriveService, this._repository);
+  /// Chamado depois de recuperar, para mostrar as notas que voltaram.
+  Future<void> Function()? onRestored;
 
-  Future<BackupResult> performBackup() async {
-    print('💾 BACKUP_SERVICE: performBackup() chamado!');
-    if (_isBackingUp) {
-      print('💾 BACKUP_SERVICE: Backup já em progresso, retornando erro');
-      return BackupResult(success: false, message: 'Backup já em progresso.');
-    }
-    _isBackingUp = true;
-    print('💾 BACKUP_SERVICE: _isBackingUp definido como true');
-    notifyListeners();
+  final SettingsService _settings;
+  final DateTime Function() _now;
 
-    try {
-      print('💾 BACKUP_SERVICE: Chamando _oneDriveService.backupData()...');
-      final success = await _oneDriveService.backupData();
-      print('💾 BACKUP_SERVICE: backupData() retornou: $success');
-      return BackupResult(
-        success: success,
-        message: success ? 'Backup realizado com sucesso!' : 'Falha no backup.',
-      );
-    } catch (e) {
-      print('❌ BACKUP_SERVICE: ERRO em performBackup(): $e');
-      return BackupResult(success: false, message: 'Erro: ${e.toString()}');
-    } finally {
-      _isBackingUp = false;
-      print('💾 BACKUP_SERVICE: _isBackingUp definido como false no finally');
+  BackupService(this._oneDriveService, GtdRepository repository,
+      {SettingsService? settings, DateTime Function() now = DateTime.now})
+      : _settings = settings ?? SettingsService(),
+        _now = now,
+        _archive = BackupArchive(
+          repository: repository,
+          imagesDirectory: ImageService().getImagesDirectory,
+          temporaryDirectory: getTemporaryDirectory,
+        );
+
+  /// Envia um backup. Com [onlyIfChanged], não repete um que já está em dia,
+  /// para cópias iguais não tomarem o lugar das antigas.
+  Future<BackupResult> performBackup({bool onlyIfChanged = false}) async {
+    final result = await _run(() async {
+      final fingerprint = await _archive.fingerprint();
+      if (onlyIfChanged && await _isInCloud(fingerprint)) {
+        await _settings.recordBackupUpToDate(_now());
+        return 'O backup já está em dia.';
+      }
+      final name = await _oneDriveService.upload(await _archive.create());
+      await _settings.recordBackup(_now(), name, fingerprint);
+      return 'Backup conferido e enviado ao OneDrive!';
+    });
+    if (result.failure == BackupFailure.temporary ||
+        result.failure == BackupFailure.needsAttention) {
+      await _settings.recordBackupFailure(_now(), result.message);
       notifyListeners();
     }
+    return result;
   }
 
-  // NOVO: Método para restaurar backup
-  Future<BackupResult> performRestore(BackupFile backupFile) async {
-    print('🔄 BACKUP_SERVICE: performRestore() chamado para backup: ${backupFile.formattedDate}');
+  Future<bool> _isInCloud(String fingerprint) async {
+    final last = await _settings.getBackupStatus();
+    if (last.fingerprint != fingerprint) return false;
+    return (await listBackups()).any((backup) => backup.name == last.name);
+  }
+
+  /// Baixa e confere o backup; só depois troca os dados do aparelho.
+  Future<BackupResult> performRestore(BackupFile backupFile) => _run(() async {
+        final bytes = await _oneDriveService.download(backupFile);
+        final count = await _archive.restore(bytes);
+        await onRestored?.call();
+        return count == 1 ? '1 nota recuperada!' : '$count notas recuperadas!';
+      });
+
+  Future<BackupResult> _run(Future<String> Function() action) async {
     if (_isBackingUp) {
-      print('🔄 BACKUP_SERVICE: Operação já em progresso, retornando erro');
-      return BackupResult(success: false, message: 'Operação já em progresso.');
+      return BackupResult(
+          success: false,
+          message: 'Operação já em progresso.',
+          failure: BackupFailure.busy);
     }
     _isBackingUp = true;
-    print('🔄 BACKUP_SERVICE: _isBackingUp definido como true');
     notifyListeners();
-
     try {
-      print('🔄 BACKUP_SERVICE: Chamando _oneDriveService.restoreData()...');
-      final success = await _oneDriveService.restoreData(backupFile);
-      print('🔄 BACKUP_SERVICE: restoreData() retornou: $success');
+      return BackupResult(success: true, message: await action());
+    } on EmptyBackupException catch (e) {
       return BackupResult(
-        success: success,
-        message: success ? 'Dados restaurados com sucesso!' : 'Falha na restauração.',
-      );
+          success: false, message: e.message, failure: BackupFailure.empty);
+    } on BackupException catch (e) {
+      return BackupResult(
+          success: false,
+          message: e.message,
+          failure: BackupFailure.needsAttention);
     } catch (e) {
-      print('❌ BACKUP_SERVICE: ERRO em performRestore(): $e');
-      return BackupResult(success: false, message: 'Erro: ${e.toString()}');
+      debugPrint('❌ Backup: $e');
+      final isConnection = e is IOException ||
+          e is http.ClientException ||
+          e is TimeoutException;
+      return BackupResult(
+          success: false,
+          message: isConnection
+              ? 'Confira a internet e o espaço livre no aparelho.'
+              : 'Não foi possível concluir o backup.',
+          failure: BackupFailure.temporary);
     } finally {
       _isBackingUp = false;
-      print('🔄 BACKUP_SERVICE: _isBackingUp definido como false no finally');
       notifyListeners();
     }
   }
@@ -81,6 +117,21 @@ class BackupService extends ChangeNotifier {
 class BackupResult {
   final bool success;
   final String message;
-  BackupResult({required this.success, required this.message});
+  final BackupFailure? failure;
+  BackupResult({required this.success, required this.message, this.failure});
+}
+
+enum BackupFailure {
+  /// Não há notas: nada a fazer.
+  empty,
+
+  /// Outro backup está em andamento.
+  busy,
+
+  /// Deve se resolver sozinho, como a falta de internet.
+  temporary,
+
+  /// Só se resolve com a pessoa, como entrar de novo na conta.
+  needsAttention,
 }
 

@@ -1,7 +1,11 @@
 import 'package:sqflite/sqflite.dart';
 import '../data/interfaces.dart';
+import '../logic/backup_archive.dart' show BackupException;
 import 'models.dart';
 import 'db.dart';
+
+/// Conteúdo de um backup: as notas e a última versão em comum com o PC.
+typedef BackupData = ({List<Entity> entities, Map<int, int> bases});
 
 class GtdRepository implements IGtdRepository {
   final DatabaseHelper _dbHelper;
@@ -96,19 +100,21 @@ class GtdRepository implements IGtdRepository {
 
   static const _basesTable = 'sync_bases';
 
-  Future<void> _createBasesTable(DatabaseExecutor db) => db.execute(
+  static Future<void> _createBasesTable(DatabaseExecutor db) => db.execute(
       'CREATE TABLE IF NOT EXISTS $_basesTable '
       '(id INTEGER PRIMARY KEY, lastUpdatedAt INTEGER NOT NULL)');
 
-  Future<Map<int, int>> _readBases(DatabaseExecutor db) async {
-    await _createBasesTable(db);
+  static Future<Map<int, int>> _readBases(DatabaseExecutor db) async {
+    final exists = await db.query('sqlite_master',
+        where: 'type = ? AND name = ?', whereArgs: ['table', _basesTable]);
+    if (exists.isEmpty) return {};
     return {
       for (final row in await db.query(_basesTable))
         row['id'] as int: row['lastUpdatedAt'] as int,
     };
   }
 
-  Future<void> _writeBases(DatabaseExecutor db, Map<int, int> bases) async {
+  static Future<void> _writeBases(DatabaseExecutor db, Map<int, int> bases) async {
     await _createBasesTable(db);
     final batch = db.batch();
     bases.forEach((id, lastUpdatedAt) => batch.insert(
@@ -174,6 +180,69 @@ class GtdRepository implements IGtdRepository {
       }
       return changed;
     });
+  }
+
+  /// Grava uma cópia em um banco novo. Copiar o arquivo com o banco aberto
+  /// poderia deixar de fora as últimas alterações.
+  Future<void> exportTo(String path) async {
+    final db = await _database;
+    // Sem transação: ela travaria o banco para o app, que pode estar salvando
+    final data = await _readAll(db);
+    final copy = await _dbHelper.createAt(path);
+    try {
+      await copy.transaction((txn) => _writeAll(txn, data));
+    } finally {
+      await copy.close();
+    }
+  }
+
+  /// Lê e confere o banco de um backup, sem tocar no banco do app.
+  static Future<BackupData> readBackup(String path) async {
+    final db = await openDatabase(path, singleInstance: false);
+    try {
+      final check = await db.rawQuery('PRAGMA integrity_check');
+      if (check.length != 1 || check.single.values.single != 'ok') {
+        throw const FormatException('integrity_check');
+      }
+      final version = await db.getVersion();
+      if (version > DatabaseHelper.databaseVersion) {
+        throw const BackupException(
+            'Este backup é de uma versão mais nova do app. Atualize o Notas.');
+      }
+      // Versões anteriores à 10 guardavam os dados de outra forma
+      if (version < 10) {
+        throw const BackupException(
+            'Este backup é de uma versão antiga demais do app.');
+      }
+      return await _readAll(db);
+    } finally {
+      await db.close();
+    }
+  }
+
+  /// Troca tudo pelo conteúdo do backup, em uma única transação.
+  Future<void> replaceAll(BackupData data) async {
+    final db = await _database;
+    await db.transaction((txn) => _writeAll(txn, data));
+  }
+
+  static Future<BackupData> _readAll(DatabaseExecutor db) async {
+    final bases = await _readBases(db);
+    // Uma única consulta já devolve as notas de um mesmo instante
+    final rows = await db.query(DatabaseHelper.entitiesTable);
+    return (entities: rows.map(Entity.fromMap).toList(), bases: bases);
+  }
+
+  static Future<void> _writeAll(Transaction txn, BackupData data) async {
+    await _createBasesTable(txn);
+    await txn.delete(_basesTable);
+    await txn.delete(DatabaseHelper.entitiesTable);
+    final batch = txn.batch();
+    for (final entity in data.entities) {
+      batch.insert(DatabaseHelper.entitiesTable, entity.toMap());
+    }
+    await batch.commit(noResult: true);
+    await _writeBases(txn, data.bases);
   }
 
   Future<void> updateAll(List<Entity> entities) async {

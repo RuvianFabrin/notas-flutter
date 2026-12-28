@@ -3,7 +3,29 @@ import 'dart:math';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// O que se sabe do último backup deste aparelho.
+class BackupStatus {
+  const BackupStatus({this.time, this.checked, this.name, this.fingerprint, this.error});
+
+  /// Quando o último backup foi enviado.
+  final DateTime? time;
+
+  /// Quando se confirmou que ele está em dia, mesmo sem enviar de novo.
+  final DateTime? checked;
+  final String? name;
+  final String? fingerprint;
+  final String? error;
+}
+
 class SettingsService {
+  static const _backupTimeKey = 'last_backup_time';
+  static const _backupCheckedKey = 'last_backup_checked';
+  static const _backupNameKey = 'last_backup_name';
+  static const _backupFingerprintKey = 'last_backup_fingerprint';
+  static const _backupErrorKey = 'last_backup_error';
+  static const _backupFailingSinceKey = 'backup_failing_since';
+  static const _backupAlertKey = 'last_backup_alert';
+  static const _ownBackupsKey = 'own_backups';
   static const _lastUsedPortKey = 'last_used_port';
   static const _autoStartServerKey = 'auto_start_server';
   static const _lastPcIpKey = 'last_pc_ip';
@@ -184,5 +206,93 @@ class SettingsService {
   Future<void> setMaxBackups(int maxBackups) async {
     await _init();
     await _prefs?.setInt(_maxBackupsKey, maxBackups);
+  }
+
+  // --- Situação do Backup ---
+  // A tarefa em segundo plano grava em outro processo do Dart, então estes
+  // valores são sempre relidos do disco.
+  Future<SharedPreferences> _fresh() async {
+    await _init();
+    await _prefs!.reload();
+    return _prefs!;
+  }
+
+  DateTime? _date(SharedPreferences prefs, String key) {
+    final value = prefs.getInt(key);
+    return value == null ? null : DateTime.fromMillisecondsSinceEpoch(value);
+  }
+
+  Future<BackupStatus> getBackupStatus() async {
+    final prefs = await _fresh();
+    return BackupStatus(
+      time: _date(prefs, _backupTimeKey),
+      checked: _date(prefs, _backupCheckedKey),
+      name: prefs.getString(_backupNameKey),
+      fingerprint: prefs.getString(_backupFingerprintKey),
+      error: prefs.getString(_backupErrorKey),
+    );
+  }
+
+  Future<void> recordBackup(
+      DateTime time, String name, String fingerprint) async {
+    final prefs = await _fresh();
+    await prefs.setInt(_backupTimeKey, time.millisecondsSinceEpoch);
+    await prefs.setString(_backupNameKey, name);
+    await prefs.setString(_backupFingerprintKey, fingerprint);
+    await prefs.setStringList(
+        _ownBackupsKey, [...?prefs.getStringList(_ownBackupsKey), name]);
+    await recordBackupUpToDate(time);
+  }
+
+  Future<void> recordBackupUpToDate(DateTime time) async {
+    final prefs = await _fresh();
+    await prefs.setInt(_backupCheckedKey, time.millisecondsSinceEpoch);
+    await prefs.remove(_backupErrorKey);
+    await prefs.remove(_backupFailingSinceKey);
+    await prefs.remove(_backupAlertKey);
+  }
+
+  Future<void> recordBackupFailure(DateTime time, String message) async {
+    final prefs = await _fresh();
+    await prefs.setString(_backupErrorKey, message);
+    if (prefs.getInt(_backupFailingSinceKey) == null) {
+      await prefs.setInt(_backupFailingSinceKey, time.millisecondsSinceEpoch);
+    }
+  }
+
+  /// Outra conta não tem os backups desta: esquece o último.
+  Future<void> forgetBackups() async {
+    final prefs = await _fresh();
+    for (final key in [
+      _backupTimeKey,
+      _backupCheckedKey,
+      _backupNameKey,
+      _backupFingerprintKey,
+      _backupErrorKey,
+      _backupFailingSinceKey,
+      _backupAlertKey,
+      _ownBackupsKey,
+    ]) {
+      await prefs.remove(key);
+    }
+  }
+
+  Future<DateTime?> getBackupFailingSince() async =>
+      _date(await _fresh(), _backupFailingSinceKey);
+
+  Future<DateTime?> getLastBackupAlert() async =>
+      _date(await _fresh(), _backupAlertKey);
+
+  Future<void> setLastBackupAlert(DateTime time) async =>
+      (await _fresh()).setInt(_backupAlertKey, time.millisecondsSinceEpoch);
+
+  /// Backups enviados por esta instalação, do mais antigo ao mais novo.
+  Future<List<String>> getOwnBackups() async =>
+      (await _fresh()).getStringList(_ownBackupsKey) ?? [];
+
+  Future<void> removeOwnBackup(String name) async {
+    final prefs = await _fresh();
+    await prefs.setStringList(_ownBackupsKey,
+        [...?prefs.getStringList(_ownBackupsKey)]..remove(name));
   }
 }
