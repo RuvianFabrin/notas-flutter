@@ -1,0 +1,36 @@
+# Ferramentas e tarefas do projeto. Listar tarefas: `mise tasks`
+
+[tools]
+flutter = "3.44.4"
+java = "temurin-17" # exigido pelo Gradle do Android
+
+[env]
+ANDROID_HOME = "/mnt/dados/Android/Sdk"
+ANDROID_SDK_ROOT = "/mnt/dados/Android/Sdk"
+# O CMake do SDK precisa vir antes do atalho do mise, senão o Gradle usa o atalho e falha
+_.path = ["/mnt/dados/Android/Sdk/platform-tools", "/mnt/dados/Android/Sdk/cmake/3.22.1/bin"]
+
+[tasks.deps]
+description = "Baixa as dependências do pubspec"
+run = "flutter pub get"
+
+[tasks.dev]
+description = "Roda o app no aparelho conectado, com hot reload"
+raw = true
+run = "flutter run"
+
+[tasks.analyze]
+description = "Analisa o código em lib/"
+run = "flutter analyze lib --no-fatal-infos --no-fatal-warnings" # falha só em erros
+
+[tasks.test]
+description = "Roda os testes"
+run = "flutter test"
+
+[tasks.apk]
+description = "Gera o APK de release"
+run = "flutter build apk --release"
+
+[tasks.doctor]
+description = "Verifica a instalação do Flutter e do Android"
+run = "flutter doctor -v"

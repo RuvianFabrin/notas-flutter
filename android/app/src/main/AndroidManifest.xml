@@ -86,7 +86,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="msauth"
-                      android:host="com.example.notas_sync" android:path="/auth"/> />
+                      android:host="com.ruvian.notas" android:path="/auth"/> />
                 </intent-filter>
         </activity>
         <provider

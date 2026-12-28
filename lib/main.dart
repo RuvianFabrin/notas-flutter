@@ -175,7 +175,7 @@ void _handleOneDriveCallback(Uri uri, OneDriveService oneDriveService) async {
   print('🔗 ONEDRIVE: Query parameters: ${uri.queryParameters}');
 
   // Verificar se é um callback do OneDrive
-  if (uri.scheme == 'msauth' && uri.host == 'com.example.notas_sync' && uri.path == '/auth') {
+  if (uri.scheme == 'msauth' && uri.host == 'com.ruvian.notas' && uri.path == '/auth') {
     print('🔗 ONEDRIVE: Callback do OneDrive identificado!');
     
     // Extrair o código de autorização

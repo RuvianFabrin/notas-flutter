@@ -13,7 +13,7 @@ import '../data/db.dart';
 
 class OneDriveService extends ChangeNotifier {
   static const String _clientId = 'a9dfff66-7489-4c30-bfb5-24141cd5d92f';
-  static const String _redirectUri = 'msauth://com.example.notas_sync/auth';
+  static const String _redirectUri = 'msauth://com.ruvian.notas/auth';
   static const String _scope = 'files.readwrite offline_access';
   static const String _folderName = 'backup_notas_sync';
   static const String _imagesFolderName = 'gtd_images';
