@@ -11,7 +11,7 @@ import 'package:provider/provider.dart';
 
 import 'helpers.dart';
 
-Future<void> openEditor(WidgetTester tester, FakeRepository repository,
+Future<GtdService> openEditor(WidgetTester tester, FakeRepository repository,
     {Entity? existing}) async {
   final service = GtdService(
       repository: repository, notificationService: FakeNotifications());
@@ -40,6 +40,7 @@ Future<void> openEditor(WidgetTester tester, FakeRepository repository,
   await tester.tap(find.text('abrir'));
   await tester.pump();
   await tester.pump(const Duration(seconds: 1));
+  return service;
 }
 
 void type(WidgetTester tester, String text) {
@@ -191,6 +192,81 @@ void main() {
     await goBack(tester);
     expect(empty.items, isEmpty);
     await close(tester);
+  });
+
+  testWidgets('digitar sem parar também salva', (tester) async {
+    final repository = FakeRepository([]);
+    await openEditor(tester, repository);
+    for (var i = 0; i < 60; i++) {
+      type(tester, 'a');
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(repository.items, hasLength(1));
+    await close(tester);
+    expect(textOf(repository.items.values.single), 'a' * 60);
+  });
+
+  testWidgets('nota aberta recebe o que veio da sincronização', (tester) async {
+    final existing = note(7, 'original');
+    final repository = FakeRepository([existing]);
+    final service = await openEditor(tester, repository, existing: existing);
+
+    repository.items[7] = note(7, 'original e celular', pinned: true);
+    await service.loadAllData();
+    await tester.pump();
+    type(tester, ' e PC');
+    await waitAutoSave(tester);
+    expect(textOf(repository.items[7]!), 'original e celular e PC');
+    expect(repository.items[7]!.isPinned, isTrue);
+    await close(tester);
+  });
+
+  testWidgets('sincronizar não apaga o que está sendo digitado',
+      (tester) async {
+    final existing = note(7, 'original');
+    final repository = FakeRepository([existing]);
+    final service = await openEditor(tester, repository, existing: existing);
+    type(tester, ' digitando');
+    repository.items[7] = note(7, 'do celular', pinned: true);
+    await service.loadAllData();
+    await waitAutoSave(tester);
+    expect(textOf(repository.items[7]!), 'original digitando');
+    expect(repository.items[7]!.isPinned, isTrue);
+
+    // A versão recebida fica guardada, uma vez só
+    type(tester, ' mais');
+    await waitAutoSave(tester);
+    expect(textOf(repository.items[7]!), 'original digitando mais');
+    final copies = repository.items.values.where((e) => e.id != 7);
+    expect(textOf(copies.single), startsWith('Cópia de conflito'));
+    expect(textOf(copies.single), endsWith('do celular'));
+    await close(tester);
+  });
+
+  testWidgets('nota que sumiu do banco é gravada de novo', (tester) async {
+    final existing = note(7, 'original');
+    final repository = FakeRepository([existing]);
+    await openEditor(tester, repository, existing: existing);
+    repository.items.clear();
+    type(tester, ' mais');
+    await waitAutoSave(tester);
+    expect(textOf(repository.items[7]!), 'original mais');
+    await close(tester);
+  });
+
+  test('alteração nova vence mesmo após um relógio adiantado', () async {
+    final future = DateTime.now().add(const Duration(days: 2));
+    final repository = FakeRepository(
+        [note(7, 'x').copyWith(lastUpdatedAt: future.millisecondsSinceEpoch)]);
+    final service = GtdService(
+        repository: repository, notificationService: FakeNotifications());
+    await service.loadAllData();
+    await service.updateEntity(service.findById(7)!);
+    expect(repository.items[7]!.lastUpdatedAt,
+        future.millisecondsSinceEpoch + 1);
+    await service.deleteEntity(7);
+    expect(repository.items[7]!.lastUpdatedAt,
+        future.millisecondsSinceEpoch + 2);
   });
 
   testWidgets('editar mantém as tags antigas e acompanha as hashtags',

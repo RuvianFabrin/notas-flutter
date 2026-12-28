@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart' as quill;
 import 'package:provider/provider.dart';
 import '../data/models.dart';
+import '../logic/conflict_copy.dart';
 import '../logic/gtd_service.dart';
 import '../logic/image_service.dart';
 import '../logic/custom_image_embed_builder.dart';
@@ -16,6 +17,16 @@ import '../logic/quill_scroll_fix.dart';
 class UnifiedEditor extends StatefulWidget {
   final Entity entity;
   final bool isNewItem;
+
+  static final Set<_UnifiedEditorState> _openEditors = {};
+
+  /// Salva o que estiver pendente nos editores abertos, antes de fechar o app.
+  /// Retorna false se alguma gravação falhou.
+  static Future<bool> saveOpenEditors() async {
+    final results = await Future.wait(
+        _openEditors.toList().map((editor) => editor.saveChanges()));
+    return results.every((saved) => saved);
+  }
 
   const UnifiedEditor({
     super.key,
@@ -63,9 +74,11 @@ class _UnifiedEditorState extends State<UnifiedEditor>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    UnifiedEditor._openEditors.add(this);
     _service = context.read<GtdService>();
     _isPersisted = !widget.isNewItem;
     _initialEntity = widget.entity;
+    _service.addListener(_adoptSyncedVersion);
     titleController = TextEditingController(text: widget.entity.title);
     currentType = widget.entity.type;
     tags = List.from(widget.entity.tags);
@@ -97,6 +110,10 @@ class _UnifiedEditorState extends State<UnifiedEditor>
 
   void onChanged() {
     // Debounce mais longo para reduzir verificações durante digitação
+    _maxWaitTimer ??= Timer(const Duration(seconds: 10), () {
+      _maxWaitTimer = null;
+      if (mounted) _preserveFocus(saveChanges);
+    });
     _debounceTimer?.cancel();
     _debounceTimer = Timer(const Duration(milliseconds: 300), () {
       if (mounted) {
@@ -106,6 +123,9 @@ class _UnifiedEditorState extends State<UnifiedEditor>
   }
   
   Timer? _debounceTimer;
+
+  // Garante um salvamento periódico mesmo para quem digita sem parar
+  Timer? _maxWaitTimer;
   
   String? get _currentContent => quillController == null
       ? null
@@ -195,6 +215,9 @@ class _UnifiedEditorState extends State<UnifiedEditor>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _service.removeListener(_adoptSyncedVersion);
+    _maxWaitTimer?.cancel();
+    UnifiedEditor._openEditors.remove(this);
     titleController.removeListener(onChanged);
     quillController?.removeListener(onChanged);
     // Se a tela foi removida sem passar pelo "voltar", salva o que faltou
@@ -252,6 +275,8 @@ class _UnifiedEditorState extends State<UnifiedEditor>
     var success = true;
     while (mounted && _hasUnsavedChanges) {
       _cancelAutoSaveTimer();
+      _maxWaitTimer?.cancel();
+      _maxWaitTimer = null;
       if (!isSaving) setState(() => isSaving = true);
       try {
         await _persist(_buildUpdatedEntity());
@@ -290,9 +315,67 @@ class _UnifiedEditorState extends State<UnifiedEditor>
     );
   }
 
+  /// Traz para o editor o que chegou pela sincronização, para que continuar
+  /// escrevendo aqui não apague o que foi feito em outro aparelho.
+  void _adoptSyncedVersion() {
+    if (!mounted || _saveInProgress != null || !_isPersisted) return;
+    final stored = _service.findById(_initialEntity.id);
+    if (stored == null || stored.isDeleted) return;
+
+    final contentChanged = stored.title != _initialEntity.title ||
+        stored.description != _initialEntity.description ||
+        !listEquals(stored.tags, _initialEntity.tags);
+    if (contentChanged && _hasUnsavedChanges) {
+      // O que está sendo escrito vale; aproveita só fixação, cor e senha.
+      // Ao salvar, a versão recebida é guardada como cópia de conflito.
+      _initialEntity = stored.copyWith(
+        title: _initialEntity.title,
+        description: _initialEntity.description,
+        tags: _initialEntity.tags,
+      );
+      return;
+    }
+    _initialEntity = stored;
+    if (!contentChanged) return;
+
+    final quill.Document document;
+    try {
+      document = quill.Document.fromJson(jsonDecode(stored.description!));
+    } catch (e) {
+      debugPrint('❌ Conteúdo sincronizado não pôde ser aberto: $e');
+      return;
+    }
+    final cursor = quillController!.selection.baseOffset;
+    quillController!.document = document;
+    quillController!.updateSelection(
+      TextSelection.collapsed(offset: cursor.clamp(0, document.length - 1)),
+      quill.ChangeSource.local,
+    );
+    titleController.text = stored.title;
+    tags = List.from(stored.tags);
+    _savedContent = _currentContent;
+    _savedHashtags = _extractHashtagsFromQuillText();
+    setState(() {});
+  }
+
+  /// Se a nota mudou em outro aparelho enquanto era editada aqui, guarda a
+  /// versão de lá como cópia antes de gravar a daqui por cima.
+  Future<void> _keepSyncedVersion(Entity edited) async {
+    final stored = _service.findById(edited.id);
+    if (stored == null ||
+        stored.isDeleted ||
+        hasSameContent(stored, _initialEntity) ||
+        hasSameContent(stored, edited)) {
+      return;
+    }
+    final copy = conflictCopyOf(stored);
+    if (_service.findById(copy.id) == null) await _service.createEntity(copy);
+  }
+
   Future<void> _persist(Entity entity) async {
     final hashtags = _extractHashtagsFromQuillText();
     if (_isPersisted) {
+      await _keepSyncedVersion(entity);
       await _service.updateEntity(entity);
     } else {
       await _service.createEntity(entity);

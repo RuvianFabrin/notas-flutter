@@ -137,7 +137,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _handleSyncAction(context, 'sync_full');
         break;
       case 'onedrive_backup':
-        _handleSyncAction(context, 'onedrive');
+        // O OneDrive não depende da conexão com o PC
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (context) => const OneDriveBackupScreen()),
+        );
         break;
     }
   }
@@ -336,11 +340,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final syncService = context.read<ISyncService>() as UnifiedSyncService;
     print('🔄 HOME_SCREEN: syncService.isConnected = ${syncService.isConnected}');
     
+    if (!syncService.isConnected) await syncService.tryAutoConnect();
+    if (!context.mounted) return;
+
     if (!syncService.isConnected) {
       print('🔄 HOME_SCREEN: Não conectado, mostrando snackbar de erro');
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Não conectado! Conecte primeiro a um dispositivo.'),
+        SnackBar(
+          content: Text(syncService.lastSyncError ??
+              'Não conectado! Abra Status da Sincronização e conecte ao PC.'),
           backgroundColor: Colors.red,
         ),
       );
@@ -363,53 +371,21 @@ class _HomeScreenState extends State<HomeScreen> {
           await syncService.sendDataToRemote();
           // NOVO: Recarrega dados após sincronização
           await context.read<GtdService>().loadAllData();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('✅ Dados enviados e lista atualizada!'),
-                backgroundColor: Colors.green,
-              ),
-            );
-          }
+          _showSyncResult(syncService, '✅ Dados enviados e lista atualizada!');
           break;
         case 'receive':
           print('🚀 USUÁRIO SOLICITOU: Receber dados do dispositivo remoto');
           await syncService.receiveDataFromRemote();
           // NOVO: Recarrega dados após sincronização
           await context.read<GtdService>().loadAllData();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('✅ Dados recebidos e lista atualizada!'),
-                backgroundColor: Colors.green,
-              ),
-            );
-          }
+          _showSyncResult(syncService, '✅ Dados recebidos e lista atualizada!');
           break;
         case 'sync_full':
           print('🚀 USUÁRIO SOLICITOU: Sincronização completa');
           await syncService.performSync();
           // NOVO: Recarrega dados após sincronização
           await context.read<GtdService>().loadAllData();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('✅ Sincronização completa e lista atualizada!'),
-                backgroundColor: Colors.green,
-              ),
-            );
-          }
-          break;
-        case 'onedrive':
-          print('🚀 USUÁRIO SOLICITOU: Abrir tela de backup OneDrive');
-          print('🚀 HOME_SCREEN: Navegando para OneDriveBackupScreen...');
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => const OneDriveBackupScreen(),
-            ),
-          );
-          print('🚀 HOME_SCREEN: Navegação para OneDriveBackupScreen concluída');
+          _showSyncResult(syncService, '✅ Sincronização completa e lista atualizada!');
           break;
       }
     } catch (e) {
@@ -423,6 +399,17 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       }
     }
+  }
+
+  void _showSyncResult(ISyncService syncService, String successMessage) {
+    if (!mounted) return;
+    final error = syncService.lastSyncError;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(error == null ? successMessage : '❌ $error'),
+        backgroundColor: error == null ? Colors.green : Colors.red,
+      ));
   }
 
   String _getSyncMessage(String action) {

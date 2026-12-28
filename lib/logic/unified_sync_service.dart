@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -14,6 +16,9 @@ import '../data/interfaces.dart';
 import '../data/models.dart';
 import '../data/repo.dart';
 import '../utils/platform_utils.dart';
+import '../utils/device_name.dart';
+import 'conflict_copy.dart';
+import 'pc_discovery.dart';
 import 'settings_service.dart';
 import 'network_service.dart';
 
@@ -28,7 +33,97 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   String? _serverIp;
   bool _isSyncing = false;
 
-  UnifiedSyncService(this._repository, this._settingsService);
+  // Código exigido por este servidor
+  String? _serverCode;
+  // Código do servidor ao qual este aparelho está conectado
+  String? _remoteCode;
+  String? _lastSyncError;
+  final Future<Directory> Function()? _imagesDirectory;
+  late final http.Client _client = _SyncClient(this);
+
+  UnifiedSyncService(this._repository, this._settingsService,
+      {@visibleForTesting Future<Directory> Function()? imagesDirectory,
+      @visibleForTesting bool? isMobile,
+      @visibleForTesting PcFinder finder = const PcFinder(),
+      @visibleForTesting this.pairTimeout = const Duration(seconds: 60)})
+      : _imagesDirectory = imagesDirectory,
+        _finder = finder,
+        _isMobile = isMobile ?? PlatformUtils.isMobile();
+
+  final bool _isMobile;
+  final PcFinder _finder;
+  final PcResponder _responder = PcResponder();
+  final Duration pairTimeout;
+  String? _serverName;
+  String _description = '';
+
+  @override
+  String? get connectedServerName => _serverName;
+
+  /// Chamado quando a sincronização muda notas deste aparelho.
+  Future<void> Function()? onEntitiesChanged;
+
+  // Só uma sincronização por vez, e no máximo uma na espera
+  Future<void> _queue = Future.value();
+  Future<void>? _waitingSync;
+
+  // Depois de "Desconectar", só volta a conectar com o QR Code ou reabrindo
+  bool _disconnectedByUser = false;
+  Future<void>? _autoConnectInProgress;
+  DateTime? _lastAutoConnectFailure;
+  static const _autoConnectRetry = Duration(minutes: 1);
+
+  @override
+  String? get accessCode => _isServerRunning ? _serverCode : null;
+  @override
+  String? get lastSyncError => _lastSyncError;
+
+  @override
+  Future<void> renewAccessCode() async {
+    _serverCode = await _settingsService.renewSyncCode();
+    notifyListeners();
+  }
+
+  void _reportFailure(String message, {bool accessDenied = false}) {
+    _lastSyncError = message;
+    if (accessDenied) _isConnected = false;
+  }
+
+  static const _accessDeniedMessage =
+      'O PC recusou o código de acesso. Conecte a ele de novo.';
+
+  /// Só deixa passar quem enviar o código de acesso.
+  Middleware get _requireCode => (inner) => (request) {
+        // Livres: provar que este é o PC certo, dizer o nome e pedir conexão.
+        // Nenhum deles entrega notas nem o código sem alguém permitir aqui
+        const open = {'GET hello', 'GET device', 'POST pair'};
+        if (open.contains('${request.method} ${request.url.path}')) {
+          return inner(request);
+        }
+        final sent = request.headers['authorization'] ?? '';
+        if (!_sameText(sent, 'Bearer $_serverCode')) {
+          debugPrint('⛔ SERVIDOR: acesso recusado, código ausente ou incorreto');
+          return Response.unauthorized('Código de acesso inválido');
+        }
+        return inner(request);
+      };
+
+  /// Compara sem revelar, pelo tempo de resposta, quantas letras acertaram.
+  static bool _sameText(String a, String b) {
+    if (a.length != b.length) return false;
+    var difference = 0;
+    for (var i = 0; i < a.length; i++) {
+      difference |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return difference == 0;
+  }
+
+  /// Aceita só nomes simples, para nunca sair da pasta de imagens.
+  static bool _isSafeFileName(String name) =>
+      name.isNotEmpty &&
+      name != '.' &&
+      name != '..' &&
+      !name.contains(RegExp(r'[/\\\x00]'));
 
   @override
   bool get isServerRunning => _isServerRunning;
@@ -41,10 +136,20 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   @override
   bool get isSyncing => _isSyncing;
 
+  bool _isDisposed = false;
+
   @override
   void dispose() {
+    _isDisposed = true;
+    _intervalTimer?.cancel();
     stopServer();
     super.dispose();
+  }
+
+  @override
+  void notifyListeners() {
+    // Operações de rede podem terminar depois do descarte
+    if (!_isDisposed) super.notifyListeners();
   }
 
   @override
@@ -55,8 +160,12 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       // começando com a última usada, tentando 8080 como fallback,
       // e depois procurando a partir de 8085.
       _currentPort = await _findAvailablePortRobust();
+      _serverCode = await _settingsService.getSyncCode();
 
       final router = Router()
+        ..get('/hello', _handleHello)
+        ..get('/device', (_) => Response.ok(_description))
+        ..post('/pair', _handlePair)
         ..get('/ping', (_) {
           debugPrint('🟢 Ping recebido no servidor');
           return Response.ok('pong');
@@ -66,22 +175,22 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         ..get('/images/<fileName>', _handleImageDownload)
         ..post('/images/upload', _handleImageUpload);
 
-      _httpServer =
-          await shelf_io.serve(router, InternetAddress.anyIPv4, _currentPort);
+      _httpServer = await shelf_io.serve(
+          const Pipeline().addMiddleware(_requireCode).addHandler(router.call),
+          InternetAddress.anyIPv4,
+          _currentPort);
       _isServerRunning = true;
       await _settingsService.setLastUsedPort(_currentPort);
+      _description = FoundPc.describe(await _settingsService.getDeviceId(),
+          await getDeviceName(), _currentPort);
+      try {
+        await _responder.start(_description, port: _finder.port);
+      } catch (e) {
+        // Sem a busca por nome, o QR Code continua funcionando
+        debugPrint('❌ Busca pelo nome indisponível: $e');
+      }
       debugPrint(
           '✅ Servidor iniciado em http://${_httpServer!.address.host}:$_currentPort');
-
-      // Teste se o servidor responde localmente
-      try {
-        final testResponse =
-            await http.get(Uri.parse('http://localhost:$_currentPort/ping'));
-        debugPrint(
-            '🧪 Teste local do servidor: ${testResponse.statusCode} - ${testResponse.body}');
-      } catch (e) {
-        debugPrint('❌ Erro no teste local: $e');
-      }
 
       notifyListeners();
     } catch (e) {
@@ -93,6 +202,8 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
 
   @override
   Future<void> stopServer() async {
+    _responder.stop();
+    answerPairRequest(false);
     await _httpServer?.close(force: true);
     _isServerRunning = false;
     _httpServer = null;
@@ -100,42 +211,294 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     notifyListeners();
   }
 
+  PairRequest? _pendingPair;
+  Completer<bool>? _pairAnswer;
+  final Map<String, DateTime> _refusedAt = {};
+  static const _refusalPause = Duration(seconds: 30);
+
   @override
-  Future<bool> connect(String ip, int port) async {
-    try {
-      debugPrint('🔍 Tentando conectar em: http://$ip:$port/ping');
-      final response = await http
-          .get(Uri.parse('http://$ip:$port/ping'))
-          .timeout(const Duration(seconds: 5));
-      debugPrint(
-          '🔍 Resposta do servidor: ${response.statusCode} - ${response.body}');
-      if (response.statusCode == 200) {
-        _isConnected = true;
-        _serverIp = ip;
-        _currentPort = port;
-        await _settingsService.setLastPcConnectionInfo(ip, port);
-        notifyListeners();
-        debugPrint('✅ Conectado ao servidor: $ip:$port');
-        return true;
-      }
-    } catch (e) {
-      debugPrint('❌ Falha na conexão: $e');
+  PairRequest? get pendingPairRequest =>
+      (_pendingPair?.number.isEmpty ?? true) ? null : _pendingPair;
+
+  @override
+  void answerPairRequest(bool allow) {
+    final answer = _pairAnswer;
+    if (answer != null && !answer.isCompleted) answer.complete(allow);
+  }
+
+  /// Segura o pedido até alguém permitir ou recusar neste PC. Só então, e só
+  /// se permitido, a resposta leva o código de acesso.
+  Future<Response> _handlePair(Request request) async {
+    // Exigir JSON impede que uma página da web aberta no PC faça o pedido
+    if (request.mimeType != 'application/json') {
+      return Response(415, body: 'Pedido inválido.');
     }
-    _isConnected = false;
-    notifyListeners();
-    return false;
+    final info =
+        request.context['shelf.io.connection_info'] as HttpConnectionInfo?;
+    final ip = info?.remoteAddress.address ?? '';
+    final refused = _refusedAt[ip];
+    if (_pendingPair != null ||
+        (refused != null &&
+            DateTime.now().difference(refused) < _refusalPause)) {
+      return Response(429, body: 'Tente de novo em instantes.');
+    }
+
+    // Reserva a vez antes de ler o corpo, para dois pedidos não se cruzarem
+    final answer = _pairAnswer = Completer<bool>();
+    _pendingPair = PairRequest('', '');
+    try {
+      final PairRequest pending;
+      try {
+        final bytes = <int>[];
+        await for (final chunk
+            in request.read().timeout(const Duration(seconds: 5))) {
+          bytes.addAll(chunk);
+          if (bytes.length > 1024) throw const FormatException();
+        }
+        final data = jsonDecode(utf8.decode(bytes)) as Map;
+        final number = data['number'];
+        if (number is! String || !RegExp(r'^\d{4}$').hasMatch(number)) {
+          throw const FormatException();
+        }
+        pending = PairRequest(cleanDeviceName(data['name']), number);
+      } catch (_) {
+        return Response.badRequest(body: 'Pedido inválido.');
+      }
+
+      _pendingPair = pending;
+      notifyListeners();
+      final bool allowed;
+      try {
+        allowed = await answer.future.timeout(pairTimeout);
+      } on TimeoutException {
+        return Response(408, body: 'Ninguém respondeu.');
+      }
+      if (!allowed) {
+        _refusedAt[ip] = DateTime.now();
+        return Response.forbidden('Conexão recusada.');
+      }
+      // Para o celular achar este PC sozinho nas próximas vezes
+      await _settingsService.setAutoStartServer(true);
+      return Response.ok(jsonEncode({'code': _serverCode}),
+          headers: {'Content-Type': 'application/json'});
+    } finally {
+      _pendingPair = null;
+      _pairAnswer = null;
+      notifyListeners();
+    }
   }
 
   @override
-  Future<void> tryAutoConnect() async {
-    if (PlatformUtils.isMobile() && await getAutoConnectOnConnect()) {
-      final lastConnection = await _settingsService.getLastPcConnectionInfo();
-      if (lastConnection != null &&
-          lastConnection['ip'] != null &&
-          lastConnection['port'] != null) {
-        await connect(lastConnection['ip']!, lastConnection['port']!);
+  Future<List<FoundPc>> findPcs() async {
+    final found = await _finder.find();
+    return found.isNotEmpty ? found : await _finder.scan();
+  }
+
+  http.Client? _pairClient;
+
+  @override
+  void cancelPairing() {
+    _pairClient?.close();
+    _pairClient = null;
+  }
+
+  @override
+  Future<PairResult> requestPairing(FoundPc pc, String number) async {
+    cancelPairing();
+    final client = _pairClient = http.Client();
+    try {
+      final response = await client
+          .post(Uri.http('${pc.host}:${pc.port}', '/pair'),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({'name': await getDeviceName(), 'number': number}))
+          .timeout(pairTimeout + const Duration(seconds: 10));
+      if (_pairClient != client) return PairResult.cancelled;
+      switch (response.statusCode) {
+        case 200:
+          final code = jsonDecode(response.body)['code'] as String;
+          if (!await connect(pc.host, pc.port, code, name: pc.name)) {
+            return PairResult.failed;
+          }
+          unawaited(autoSync());
+          return PairResult.allowed;
+        case 403:
+          return PairResult.denied;
+        case 408:
+          return PairResult.noAnswer;
+        case 429:
+          return PairResult.busy;
+        default:
+          return PairResult.failed;
       }
+    } catch (e) {
+      if (_pairClient != client) return PairResult.cancelled;
+      debugPrint('❌ Pedido de conexão falhou: $e');
+      return PairResult.failed;
+    } finally {
+      client.close();
+      if (_pairClient == client) _pairClient = null;
     }
+  }
+
+  /// Prova que este PC conhece o código, sem mostrá-lo.
+  Response _handleHello(Request request) {
+    final nonce = request.url.queryParameters['nonce'] ?? '';
+    if (nonce.length < 16 || nonce.length > 64) {
+      return Response.badRequest(body: 'Pedido inválido.');
+    }
+    return Response.ok(_proof(_serverCode!, nonce));
+  }
+
+  static String _proof(String code, String nonce) =>
+      Hmac(sha256, utf8.encode(code))
+          .convert(utf8.encode('notas-sync:$nonce'))
+          .toString();
+
+  /// Confere se o PC está na rede e é mesmo o dono do código. Em outra rede, o
+  /// mesmo IP pode ser de um estranho, que não deve receber o código.
+  Future<bool> _verifyServer(String ip, int port, String code) async {
+    final random = Random.secure();
+    final nonce =
+        base64Url.encode(List.generate(18, (_) => random.nextInt(256)));
+    try {
+      final response = await http
+          .get(Uri.http('$ip:$port', '/hello', {'nonce': nonce}))
+          .timeout(const Duration(seconds: 3));
+      if (response.statusCode != 200) {
+        _reportFailure('O endereço $ip:$port não respondeu como o app Notas.');
+        return false;
+      }
+      if (!_sameText(response.body, _proof(code, nonce))) {
+        _reportFailure(_accessDeniedMessage);
+        return false;
+      }
+      return true;
+    } catch (e) {
+      debugPrint('❌ PC não encontrado: $e');
+      _reportFailure('O PC ($ip:$port) não está disponível nesta rede.');
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> connect(String ip, int port, String code,
+      {String? name}) async {
+    _lastSyncError = null;
+    _isConnected = false;
+    if (await _verifyServer(ip, port, code)) {
+      _isConnected = true;
+      _disconnectedByUser = false;
+      _lastAutoConnectFailure = null;
+      _serverIp = ip;
+      _currentPort = port;
+      _remoteCode = code;
+      _serverName = name;
+      await _settingsService.setLastPcConnectionInfo(ip, port, code, name);
+      debugPrint('✅ Conectado ao servidor: $ip:$port');
+    }
+    notifyListeners();
+    return _isConnected;
+  }
+
+  @override
+  Future<void> tryAutoConnect() {
+    return _autoConnectInProgress ??=
+        _autoConnect().whenComplete(() => _autoConnectInProgress = null);
+  }
+
+  Future<void> _autoConnect() async {
+    if (!_isMobile || _isConnected || _disconnectedByUser) return;
+    if (!await getAutoConnectOnConnect()) return;
+    final last = await _settingsService.getLastPcConnectionInfo();
+    if (last == null) return;
+    final String code = last['code'];
+    if (await connect(last['ip'], last['port'], code, name: last['name'])) {
+      return;
+    }
+
+    // O roteador pode ter dado outro IP ao PC: procura quem prova ter o código
+    final error = _lastSyncError;
+    for (final pc in await _finder.find()) {
+      if (_disconnectedByUser) return;
+      if (await connect(pc.host, pc.port, code, name: pc.name)) return;
+    }
+    _lastSyncError = error;
+    _lastAutoConnectFailure = DateTime.now();
+    notifyListeners();
+  }
+
+  @override
+  Future<void> autoSync() async {
+    if (!_isMobile || !await getAutoSyncOnSave()) return;
+    if (!_isConnected) {
+      // Fora de casa, não procura o PC a cada salvamento
+      final failure = _lastAutoConnectFailure;
+      if (failure != null &&
+          DateTime.now().difference(failure) < _autoConnectRetry) {
+        return;
+      }
+      await tryAutoConnect();
+    }
+    if (_isConnected) await performSync();
+  }
+
+  @override
+  Future<void> onAppOpened() async {
+    if (!_isMobile) return;
+    _isAppVisible = true;
+    _lastAutoConnectFailure = null;
+    await _restartIntervalTimer();
+    await tryAutoConnect();
+    await autoSync();
+    await _syncIfDue();
+  }
+
+  @override
+  void onAppHidden() {
+    _isAppVisible = false;
+    _intervalTimer?.cancel();
+    _intervalTimer = null;
+  }
+
+  bool _isAppVisible = false;
+  Timer? _intervalTimer;
+  DateTime? _lastSuccessfulSync;
+
+  Future<void> _restartIntervalTimer() async {
+    final minutes = await getSyncInterval();
+    _intervalTimer?.cancel();
+    _intervalTimer = null;
+    // O app pode ter saído da tela enquanto a configuração era lida
+    if (!_isMobile || !_isAppVisible || _isDisposed || minutes <= 0) return;
+    _intervalTimer =
+        Timer.periodic(Duration(minutes: minutes), (_) => _syncByInterval());
+  }
+
+  /// Ao abrir, sincroniza se o intervalo já passou com o app fechado.
+  Future<void> _syncIfDue() async {
+    final minutes = await getSyncInterval();
+    if (minutes <= 0) return;
+    final last = _lastSuccessfulSync;
+    if (last != null &&
+        DateTime.now().difference(last) < Duration(minutes: minutes)) {
+      return;
+    }
+    if (_isConnected) await performSync();
+  }
+
+  Future<void> _syncByInterval() async {
+    await tryAutoConnect();
+    if (_isConnected) await performSync();
+  }
+
+  @override
+  Future<int> getSyncInterval() => _settingsService.getSyncInterval();
+
+  @override
+  Future<void> setSyncInterval(int minutes) async {
+    await _settingsService.setSyncInterval(minutes);
+    await _restartIntervalTimer();
+    notifyListeners();
   }
 
   /// Tenta iniciar o servidor automaticamente se for desktop e a configuração estiver ativada
@@ -181,69 +544,81 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
 
   @override
   Future<void> disconnect() async {
+    _disconnectedByUser = true;
     _isConnected = false;
     _serverIp = null;
+    _remoteCode = null;
+    _lastSyncError = null;
     notifyListeners();
   }
 
   @override
-  Future<void> performSync() async {
-    if (!_isConnected || _isSyncing) return;
-
-    _isSyncing = true;
-    notifyListeners();
-
-    try {
+  Future<void> performSync() {
+    // Pedidos feitos durante uma sincronização viram uma só, logo depois,
+    // para levar também o que foi salvo nesse meio-tempo
+    return _waitingSync ??= _enqueue(() async {
       await _syncEntities();
       await _syncImages();
-      debugPrint('✅ Sincronização concluída!');
-    } catch (e) {
-      debugPrint('❌ Erro geral na sincronização: $e');
-    } finally {
-      _isSyncing = false;
-      notifyListeners();
-    }
+      if (_lastSyncError == null) _lastSuccessfulSync = DateTime.now();
+    }, onStart: () => _waitingSync = null);
   }
 
   // NOVO: Método para enviar dados locais para o servidor/cliente
-  Future<void> sendDataToRemote() async {
-    if (!_isConnected || _isSyncing) return;
+  Future<void> sendDataToRemote() => _enqueue(() async {
+        await _sendEntitiesOnly();
+        await _uploadImagesOnly();
+      });
 
-    _isSyncing = true;
-    notifyListeners();
+  // NOVO: Método para receber dados do servidor/cliente
+  Future<void> receiveDataFromRemote() => _enqueue(() async {
+        await _receiveEntitiesOnly();
+        await _downloadImagesOnly();
+      });
 
-    try {
-      debugPrint(
-          '📤 INICIANDO ENVIO de dados locais para o dispositivo remoto...');
-      await _sendEntitiesOnly();
-      await _uploadImagesOnly();
-      debugPrint('✅ ENVIO CONCLUÍDO com sucesso!');
-    } catch (e) {
-      debugPrint('❌ ERRO NO ENVIO: $e');
-    } finally {
-      _isSyncing = false;
+  Future<void> _enqueue(Future<void> Function() action,
+      {VoidCallback? onStart}) {
+    return _queue = _queue.then((_) async {
+      onStart?.call();
+      if (!_isConnected) return;
+
+      _isSyncing = true;
+      _lastSyncError = null;
       notifyListeners();
+      try {
+        // O PC pode ter saído da rede desde a última vez
+        if (await _verifyServer(_serverIp!, _currentPort, _remoteCode!)) {
+          await action();
+        } else {
+          _isConnected = false;
+          _lastAutoConnectFailure = DateTime.now();
+        }
+      } catch (e) {
+        debugPrint('❌ Erro geral na sincronização: $e');
+        _lastSyncError ??= 'Erro ao sincronizar.';
+      } finally {
+        _isSyncing = false;
+        notifyListeners();
+      }
+    });
+  }
+
+  Future<void> _mergeReceived(List<Entity> received,
+      {Map<int, int>? remoteBases, Map<int, int> sent = const {}}) async {
+    if (await _repository.mergeWith(received, mergeEntities,
+        remoteBases: remoteBases, sent: sent)) {
+      await onEntitiesChanged?.call();
     }
   }
 
-  // NOVO: Método para receber dados do servidor/cliente
-  Future<void> receiveDataFromRemote() async {
-    if (!_isConnected || _isSyncing) return;
+  static Map<int, int> _versionsOf(List<Entity> entities) =>
+      {for (final entity in entities) entity.id: entity.lastUpdatedAt};
 
-    _isSyncing = true;
-    notifyListeners();
-
-    try {
-      debugPrint('📥 INICIANDO RECEBIMENTO de dados do dispositivo remoto...');
-      await _receiveEntitiesOnly();
-      await _downloadImagesOnly();
-      debugPrint('✅ RECEBIMENTO CONCLUÍDO com sucesso!');
-    } catch (e) {
-      debugPrint('❌ ERRO NO RECEBIMENTO: $e');
-    } finally {
-      _isSyncing = false;
-      notifyListeners();
-    }
+  Future<String> _syncPayload(List<Entity> entities) async {
+    final bases = await _repository.getSyncBases();
+    return jsonEncode({
+      'entities': entities.map((e) => e.toMap()).toList(),
+      'bases': bases.map((id, version) => MapEntry('$id', version)),
+    });
   }
 
   // NOVO: Método para APENAS ENVIAR entidades locais
@@ -258,17 +633,23 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
             '📝 Entidade: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}');
       }
 
-      final response = await http
-          .post(
+      final response = await _client.post(
             Uri.parse('http://$_serverIp:$_currentPort/sync'),
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(
-                {'entities': localEntities.map((e) => e.toMap()).toList()}),
+            body: await _syncPayload(localEntities),
           )
           .timeout(const Duration(seconds: 60));
 
       debugPrint('📡 Resposta do servidor: ${response.statusCode}');
       if (response.statusCode == 200) {
+        // O que o PC aceitou passa a ser a versão em comum
+        final sent = _versionsOf(localEntities);
+        final accepted = _versionsOf(
+            (jsonDecode(response.body)['entities'] as List)
+                .map((data) => Entity.fromMap(data as Map<String, dynamic>))
+                .toList())
+          ..removeWhere((id, version) => sent[id] != version);
+        await _repository.saveSyncBases(accepted);
         debugPrint('✅ Entidades enviadas com sucesso!');
       } else {
         debugPrint(
@@ -276,6 +657,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       }
     } catch (e) {
       debugPrint('❌ ERRO no envio de entidades: $e');
+      _lastSyncError ??= 'Erro ao sincronizar as notas.';
     }
   }
 
@@ -285,8 +667,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       debugPrint('📥 SOLICITANDO entidades do servidor...');
 
       // Envia entidades vazias para apenas receber as do servidor
-      final response = await http
-          .post(
+      final response = await _client.post(
             Uri.parse('http://$_serverIp:$_currentPort/sync'),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({'entities': []}), // Envia lista vazia
@@ -308,10 +689,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         }
 
         // Mescla com as locais para não perder dados
-        final localEntities = await _repository.getAll();
-        final finalEntities = mergeEntities(localEntities, serverEntities);
-
-        await _repository.clearAndInsert(finalEntities);
+        await _mergeReceived(serverEntities);
         debugPrint('✅ Entidades recebidas e mescladas com sucesso!');
       } else {
         debugPrint(
@@ -319,6 +697,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       }
     } catch (e) {
       debugPrint('❌ ERRO no recebimento de entidades: $e');
+      _lastSyncError ??= 'Erro ao sincronizar as notas.';
     }
   }
 
@@ -351,7 +730,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
             request.files.add(await http.MultipartFile.fromPath(
                 'image', file.path,
                 filename: fileName));
-            final response = await request.send();
+            final response = await _client.send(request);
             debugPrint('📤 Upload de $fileName: ${response.statusCode}');
           } else {
             debugPrint('❌ Arquivo não encontrado: $fileName');
@@ -377,8 +756,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         debugPrint('📁 Diretório de imagens criado');
       }
 
-      final response = await http
-          .get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
+      final response = await _client.get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
       if (response.statusCode != 200) {
         debugPrint(
             '❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
@@ -395,7 +773,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
           debugPrint('📥 Baixando imagem: $fileName');
           final url = 'http://$_serverIp:$_currentPort/images/$fileName';
           debugPrint('📡 URL de download: $url');
-          final res = await http.get(Uri.parse(url));
+          final res = await _client.get(Uri.parse(url));
           debugPrint(
               '📡 Response status: ${res.statusCode}, Content-Length: ${res.contentLength}');
           if (res.statusCode == 200) {
@@ -432,12 +810,10 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       }
 
       debugPrint('📡 Enviando para: http://$_serverIp:$_currentPort/sync');
-      final response = await http
-          .post(
+      final response = await _client.post(
             Uri.parse('http://$_serverIp:$_currentPort/sync'),
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(
-                {'entities': localEntities.map((e) => e.toMap()).toList()}),
+            body: await _syncPayload(localEntities),
           )
           .timeout(const Duration(seconds: 60));
 
@@ -454,10 +830,8 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
               '📝 Servidor: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
         }
 
-        final finalEntities = mergeEntities(localEntities, serverEntities);
-        debugPrint('📊 Entidades após merge: ${finalEntities.length}');
-
-        await _repository.clearAndInsert(finalEntities);
+        await _mergeReceived(serverEntities,
+            sent: _versionsOf(localEntities));
         debugPrint('✅ Entidades sincronizadas com sucesso.');
       } else {
         debugPrint(
@@ -465,6 +839,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       }
     } catch (e) {
       debugPrint('❌ ERRO na sincronização de entidades: $e');
+      _lastSyncError ??= 'Erro ao sincronizar as notas.';
     }
   }
 
@@ -484,8 +859,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       debugPrint(
           '🔍 Imagens locais encontradas: ${localImages.length} - $localImages');
 
-      final response = await http
-          .get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
+      final response = await _client.get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
       if (response.statusCode != 200) {
         debugPrint(
             '❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
@@ -512,7 +886,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
             request.files.add(await http.MultipartFile.fromPath(
                 'image', file.path,
                 filename: fileName));
-            final response = await request.send();
+            final response = await _client.send(request);
             debugPrint('📤 Upload de $fileName: ${response.statusCode}');
           }
         } catch (e) {
@@ -523,7 +897,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       // Download de imagens do servidor que não estão localmente
       for (var fileName in toDownload) {
         try {
-          final res = await http.get(
+          final res = await _client.get(
               Uri.parse('http://$_serverIp:$_currentPort/images/$fileName'));
           if (res.statusCode == 200) {
             final file = File(p.join(imagesDir.path, fileName));
@@ -550,11 +924,9 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         .map((data) => Entity.fromMap(data as Map<String, dynamic>))
         .toList();
 
-    final serverEntities = await _repository.getAll();
-
-    final mergedEntities = mergeEntities(serverEntities, clientEntities);
-
-    await _repository.clearAndInsert(mergedEntities);
+    final bases = (clientData['bases'] as Map<String, dynamic>? ?? {})
+        .map((id, version) => MapEntry(int.parse(id), version as int));
+    await _mergeReceived(clientEntities, remoteBases: bases);
 
     final finalEntities = await _repository.getAll();
 
@@ -564,8 +936,26 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     );
   }
 
+  /// Se os dois lados mudaram o texto desde a versão em comum, guarda como
+  /// cópia a versão que vai perder para a mais recente.
+  void _keepConflict(
+      Entity server, Entity client, int? base, Map<int, Entity> result) {
+    // Sem versão em comum conhecida, não dá para saber se houve conflito
+    if (base == null) return;
+    if (server.lastUpdatedAt <= base || client.lastUpdatedAt <= base) return;
+    if (hasSameContent(server, client)) return;
+
+    final loser =
+        client.lastUpdatedAt > server.lastUpdatedAt ? server : client;
+    // Uma exclusão que perdeu para uma edição não tem texto novo a guardar
+    if (loser.isDeleted) return;
+    final copy = conflictCopyOf(loser);
+    result.putIfAbsent(copy.id, () => copy);
+  }
+
   @visibleForTesting
-  List<Entity> mergeEntities(List<Entity> server, List<Entity> client) {
+  List<Entity> mergeEntities(List<Entity> server, List<Entity> client,
+      [Map<int, int> bases = const {}]) {
     debugPrint(
         '🔄 MERGE: Entidades servidor: ${server.length}, cliente: ${client.length}');
     final map = <int, Entity>{};
@@ -588,6 +978,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         debugPrint('✅ MERGE: Nova entidade do cliente: ${entity.id}');
       } else {
         final serverEntity = map[entity.id]!;
+        _keepConflict(serverEntity, entity, bases[entity.id], map);
         if (entity.lastUpdatedAt > serverEntity.lastUpdatedAt) {
           // Entidade do cliente é mais recente
           map[entity.id] = entity;
@@ -630,6 +1021,10 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
 
   Future<Response> _handleImageDownload(
       Request request, String fileName) async {
+    fileName = Uri.decodeComponent(fileName);
+    if (!_isSafeFileName(fileName)) {
+      return Response.badRequest(body: 'Nome de arquivo inválido.');
+    }
     debugPrint('📡 SERVIDOR: Requisição de download para: $fileName');
     final imagesDir = await _getImagesDirectory();
     final file = File(p.join(imagesDir.path, fileName));
@@ -657,6 +1052,9 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
               ?.group(1);
 
           if (filename != null) {
+            if (!_isSafeFileName(filename)) {
+              return Response.badRequest(body: 'Nome de arquivo inválido.');
+            }
             final file = File(p.join(imagesDir.path, filename));
             await part.pipe(file.openWrite());
           }
@@ -673,6 +1071,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   }
 
   Future<Directory> _getImagesDirectory() async {
+    if (_imagesDirectory != null) return _imagesDirectory();
     final docDir = await getApplicationDocumentsDirectory();
     final imagesDir = Directory(p.join(docDir.path, 'gtd_images'));
     debugPrint('📁 Diretório base de documentos: ${docDir.path}');
@@ -760,5 +1159,34 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<void> setAutoSyncOnSave(bool value) async {
     await _settingsService.setAutoSyncOnSave(value);
     notifyListeners();
+  }
+}
+
+/// Envia o código de acesso em cada pedido e registra as falhas, para que o
+/// app não diga que sincronizou quando não conseguiu.
+class _SyncClient extends http.BaseClient {
+  _SyncClient(this._service);
+
+  final UnifiedSyncService _service;
+  final http.Client _inner = http.Client();
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    request.headers['Authorization'] = 'Bearer ${_service._remoteCode}';
+    try {
+      final response =
+          await _inner.send(request).timeout(const Duration(seconds: 55));
+      if (response.statusCode == 401) {
+        _service._reportFailure(UnifiedSyncService._accessDeniedMessage,
+            accessDenied: true);
+      } else if (response.statusCode != 200) {
+        _service._reportFailure(
+            'O PC respondeu com erro ${response.statusCode}.');
+      }
+      return response;
+    } catch (e) {
+      _service._reportFailure('A conexão com o PC falhou.');
+      rethrow;
+    }
   }
 }

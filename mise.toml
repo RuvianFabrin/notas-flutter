@@ -34,3 +34,12 @@ run = "flutter build apk --release"
 [tasks.doctor]
 description = "Verifica a instalação do Flutter e do Android"
 run = "flutter doctor -v"
+
+[tasks.test-pc]
+description = "Testa o app inteiro no PC, com dados temporários"
+run = "tool/test_pc.sh"
+
+[tasks.pc]
+description = "Abre o app no PC (Linux), com hot reload"
+raw = true
+run = "flutter run -d linux"

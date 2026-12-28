@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import '../data/interfaces.dart';
@@ -84,7 +86,8 @@ class GtdService extends ChangeNotifier {
 
   Future<void> loadAllData() async {
     print('📊 GTD_SERVICE: Iniciando loadAllData()...');
-    _isLoading = true;
+    // Recarregar com a lista já na tela não deve escondê-la
+    _isLoading = _entities.isEmpty;
     _lastError = null;
     notifyListeners();
     try {
@@ -117,13 +120,27 @@ class GtdService extends ChangeNotifier {
   }
   
   Future<void> updateEntity(Entity entity) async {
-    final updatedEntity = entity.copyWith(lastUpdatedAt: DateTime.now().millisecondsSinceEpoch);
-    await _repository.update(updatedEntity);
+    final updatedEntity = _stamp(entity);
+    if (await _repository.update(updatedEntity) == 0) {
+      // A linha não existe mais: grava de novo em vez de perder o conteúdo
+      await _repository.create(updatedEntity);
+    }
     _notificationService.scheduleNotification(updatedEntity);
     await loadAllData();
     _triggerAutoSync();
   }
   
+  /// Marca a alteração como a mais recente. A sincronização fica com a versão
+  /// de maior data, então ela precisa superar a anterior mesmo que tenha vindo
+  /// de um aparelho com o relógio adiantado.
+  Entity _stamp(Entity entity) {
+    final previous = _findById(entity.id)?.lastUpdatedAt ?? 0;
+    return entity.copyWith(
+        lastUpdatedAt: max(generateTimestamp(), previous + 1));
+  }
+
+  Entity? findById(int id) => _findById(id);
+
   Entity? _findById(int id) {
     for (final entity in _entities) {
       if (entity.id == id) return entity;
@@ -139,7 +156,7 @@ class GtdService extends ChangeNotifier {
        _notificationService.cancelNotifications(entity);
        // Marca como deletado em vez de excluir
        final deletedEntity = entity.markAsDeleted();
-       await _repository.update(deletedEntity);
+       await _repository.update(_stamp(deletedEntity));
        await loadAllData();
        _triggerAutoSync();
     }
@@ -158,7 +175,7 @@ class GtdService extends ChangeNotifier {
       for (final id in ids.toList()) {
         final entity = _findById(id);
         if (entity != null && entity.isDeleted) {
-          await _repository.update(entity.purge());
+          await _repository.update(_stamp(entity.purge()));
         }
       }
     } finally {
@@ -172,16 +189,14 @@ class GtdService extends ChangeNotifier {
     final entity = _findById(id);
     if (entity != null && entity.isDeleted) {
        final restoredEntity = entity.restore();
-       await _repository.update(restoredEntity);
+       await _repository.update(_stamp(restoredEntity));
        await loadAllData();
        _triggerAutoSync();
     }
   }
 
-  void _triggerAutoSync() async {
-    if (_syncService != null && await _syncService!.getAutoSyncOnSave()) {
-      _syncService!.performSync();
-    }
+  void _triggerAutoSync() {
+    _syncService?.autoSync();
   }
   
   /// Força uma atualização da UI - útil para debugging

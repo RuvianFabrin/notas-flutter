@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:provider/provider.dart';
 import '../data/interfaces.dart';
+import '../logic/sync_address.dart';
 
 class QrCodeScanScreen extends StatefulWidget {
   const QrCodeScanScreen({super.key});
@@ -37,25 +38,15 @@ class _QrCodeScanScreenState extends State<QrCodeScanScreen> {
       _lastScannedCode = code;
     });
 
-    debugPrint('QR Code detectado: $code');
-
     try {
-      final uri = Uri.tryParse(code);
-      
-      if (uri == null) {
-        setState(() {
-          _errorMessage = 'QR Code inválido: não é uma URL válida';
-          _isProcessing = false;
-        });
-        return;
-      }
+      final address = SyncAddress.tryParse(code);
 
-      if (!uri.hasScheme || uri.host.isEmpty || uri.port == 0) {
+      if (address == null) {
         setState(() {
-          _errorMessage = 'QR Code inválido: URL incompleta (Host: ${uri.host}, Porta: ${uri.port})';
+          _errorMessage =
+              'Este não é um QR Code do Notas, ou o app do PC está desatualizado.';
           _isProcessing = false;
         });
-        debugPrint('URL inválida - Host: ${uri.host}, Port: ${uri.port}');
         return;
       }
 
@@ -63,17 +54,15 @@ class _QrCodeScanScreenState extends State<QrCodeScanScreen> {
       await _controller.stop();
 
       final syncService = context.read<ISyncService>();
-      debugPrint('🔍 Tentando conectar em: ${uri.host}:${uri.port}');
-      debugPrint('🔍 URL completa escaneada: $code');
-      
-      final success = await syncService.connect(uri.host, uri.port);
-      debugPrint('🔍 Resultado da conexão: $success');
+      final success = await syncService.connect(
+          address.host, address.port, address.code);
 
+      if (success) syncService.autoSync();
       if (success && mounted) {
         // Mostra feedback de sucesso antes de fechar
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Conectado a ${uri.host}:${uri.port}'),
+            content: Text('Conectado a ${address.host}:${address.port}'),
             backgroundColor: Colors.green,
             duration: const Duration(seconds: 2),
           ),
@@ -87,7 +76,8 @@ class _QrCodeScanScreenState extends State<QrCodeScanScreen> {
         }
       } else if (mounted) {
         setState(() {
-          _errorMessage = 'Não foi possível conectar ao servidor ${uri.host}:${uri.port}';
+          _errorMessage = syncService.lastSyncError ??
+              'Não foi possível conectar ao PC.';
           _isProcessing = false;
           _lastScannedCode = null; // Permite tentar novamente o mesmo código
         });
@@ -146,7 +136,6 @@ class _QrCodeScanScreenState extends State<QrCodeScanScreen> {
               final List<Barcode> barcodes = capture.barcodes;
               if (barcodes.isNotEmpty) {
                 final String? code = barcodes.first.rawValue;
-                debugPrint('Barcode detectado: $code');
                 if (code != null && code.isNotEmpty) {
                   _processQrCode(code);
                 }

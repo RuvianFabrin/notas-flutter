@@ -94,6 +94,88 @@ class GtdRepository implements IGtdRepository {
     await _dbHelper.forceSchemaUpdate();
   }
 
+  static const _basesTable = 'sync_bases';
+
+  Future<void> _createBasesTable(DatabaseExecutor db) => db.execute(
+      'CREATE TABLE IF NOT EXISTS $_basesTable '
+      '(id INTEGER PRIMARY KEY, lastUpdatedAt INTEGER NOT NULL)');
+
+  Future<Map<int, int>> _readBases(DatabaseExecutor db) async {
+    await _createBasesTable(db);
+    return {
+      for (final row in await db.query(_basesTable))
+        row['id'] as int: row['lastUpdatedAt'] as int,
+    };
+  }
+
+  Future<void> _writeBases(DatabaseExecutor db, Map<int, int> bases) async {
+    await _createBasesTable(db);
+    final batch = db.batch();
+    bases.forEach((id, lastUpdatedAt) => batch.insert(
+          _basesTable,
+          {'id': id, 'lastUpdatedAt': lastUpdatedAt},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        ));
+    await batch.commit(noResult: true);
+  }
+
+  /// Data da última versão de cada nota em comum com o PC.
+  Future<Map<int, int>> getSyncBases() async => _readBases(await _database);
+
+  Future<void> saveSyncBases(Map<int, int> bases) async {
+    final db = await _database;
+    await db.transaction((txn) => _writeBases(txn, bases));
+  }
+
+  /// Junta as entidades recebidas às locais em uma única transação, gravando
+  /// só o que mudou. Assim, nada salvo durante a sincronização se perde.
+  ///
+  /// [merge] recebe a data da última versão em comum de cada nota. No PC, ela
+  /// vem do celular em [remoteBases]. No celular, está guardada aqui, e [sent]
+  /// traz as versões que ele acabou de enviar.
+  /// Retorna true se algo mudou aqui.
+  Future<bool> mergeWith(
+    List<Entity> incoming,
+    List<Entity> Function(
+            List<Entity> local, List<Entity> incoming, Map<int, int> bases)
+        merge, {
+    Map<int, int>? remoteBases,
+    Map<int, int> sent = const {},
+  }) async {
+    final db = await _database;
+    return db.transaction((txn) async {
+      final bases = remoteBases ?? await _readBases(txn);
+      if (remoteBases == null) {
+        for (final entity in incoming) {
+          // O PC ficou com a versão enviada: ela passa a ser a em comum
+          if (sent[entity.id] == entity.lastUpdatedAt) {
+            bases[entity.id] = entity.lastUpdatedAt;
+          }
+        }
+      }
+
+      final rows = await txn.query(DatabaseHelper.entitiesTable);
+      final local = rows.map(Entity.fromMap).toList();
+      final localById = {for (final entity in local) entity.id: entity};
+      var changed = false;
+      for (final entity in merge(local, incoming, bases)) {
+        if (identical(entity, localById[entity.id])) continue;
+        changed = true;
+        await txn.insert(
+          DatabaseHelper.entitiesTable,
+          entity.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      if (remoteBases == null) {
+        await _writeBases(txn,
+            {for (final entity in incoming) entity.id: entity.lastUpdatedAt});
+      }
+      return changed;
+    });
+  }
+
   Future<void> updateAll(List<Entity> entities) async {
     final db = await _database;
     final batch = db.batch();

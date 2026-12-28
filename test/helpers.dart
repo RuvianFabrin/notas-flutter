@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:gtd_plus/data/interfaces.dart';
 import 'package:gtd_plus/data/models.dart';
 
@@ -83,3 +84,11 @@ Entity note(int id, String text,
       isPinned: pinned,
       highlightColor: color,
     );
+
+Future<void> until(Future<bool> Function() condition) async {
+  for (var i = 0; i < 100; i++) {
+    if (await condition()) return;
+    await Future.delayed(const Duration(milliseconds: 50));
+  }
+  fail('A condição não aconteceu a tempo.');
+}

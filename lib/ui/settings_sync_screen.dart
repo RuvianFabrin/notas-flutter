@@ -6,7 +6,7 @@ import 'package:app_links/app_links.dart';
 import '../data/interfaces.dart';
 import '../logic/onedrive_service.dart';
 import '../logic/backup_service.dart';
-import 'qr_code_scan_screen.dart';
+import 'find_pc_screen.dart';
 import 'qr_code_screen.dart';
 import 'onedrive_backup_screen.dart';
 import '../utils/platform_utils.dart';
@@ -120,6 +120,8 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
             if (PlatformUtils.isDesktop()) _buildAutoStartServerSwitch(syncService),
             if (PlatformUtils.isMobile()) _buildAutoConnectSwitch(syncService),
             _buildAutoSyncOnSaveSwitch(syncService),
+            if (PlatformUtils.isMobile())
+              SyncIntervalTile(syncService: syncService),
           ],
         ),
       ),
@@ -134,7 +136,7 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
         if (!snapshot.hasData) return const SizedBox.shrink();
         return SwitchListTile(
           title: const Text('Iniciar servidor automaticamente'),
-          subtitle: const Text('O servidor será iniciado automaticamente quando o aplicativo for aberto no Windows.'),
+          subtitle: const Text('Liga o servidor sempre que o aplicativo for aberto. Só entra o aparelho que você permitir.'),
           value: snapshot.data!,
           onChanged: (value) async {
             await settings.setAutoStartServer(value);
@@ -167,6 +169,7 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
         if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
         return SwitchListTile(
           title: const Text('Conectar ao último PC automaticamente'),
+          subtitle: const Text('Ao abrir o app, procura o último PC usado. Se ele não estiver na rede, nada muda.'),
           value: snapshot.data!,
           onChanged: (value) {
             syncService.setAutoConnectOnConnect(value);
@@ -183,7 +186,9 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
         if (!snapshot.hasData) return const SizedBox.shrink();
         return SwitchListTile(
           title: const Text('Sincronizar ao salvar'),
-          subtitle: const Text('Sincroniza automaticamente após qualquer alteração.'),
+          subtitle: Text(PlatformUtils.isMobile()
+              ? 'Sincroniza ao abrir o app e após cada alteração, se o PC estiver na rede.'
+              : 'Vale para o celular: é ele que inicia a sincronização.'),
           value: snapshot.data!,
           onChanged: (value) {
             syncService.setAutoSyncOnSave(value);
@@ -199,7 +204,7 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Servidor ativo. Use o app Android para escanear o QR Code.'),
+          const Text('Servidor ativo. No celular, toque em "Conectar ao PC" e escolha este computador.'),
           const SizedBox(height: 8),
           ElevatedButton.icon(
             icon: const Icon(Icons.qr_code),
@@ -224,11 +229,27 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
   }
 
   Widget _buildMobileSyncUI(ISyncService sync) {
+    final error = sync.lastSyncError;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(error,
+                style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          ),
+        _buildMobileConnectionUI(sync),
+      ],
+    );
+  }
+
+  Widget _buildMobileConnectionUI(ISyncService sync) {
     if (sync.isConnected) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('Conectado a: ${sync.connectedServerIp}'),
+          Text('Conectado a: ${sync.connectedServerName ?? sync.connectedServerIp}'),
           const SizedBox(height: 8),
           ElevatedButton.icon(
             icon: const Icon(Icons.sync),
@@ -246,9 +267,9 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
       );
     }
     return ElevatedButton.icon(
-      icon: const Icon(Icons.qr_code_scanner),
-      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const QrCodeScanScreen())),
-      label: const Text('Conectar ao PC (Escanear QR)'),
+      icon: const Icon(Icons.wifi_find),
+      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const FindPcScreen())),
+      label: const Text('Conectar ao PC'),
     );
   }
 
@@ -336,3 +357,44 @@ class _SettingsSyncScreenState extends State<SettingsSyncScreen> {
   }
 }
 
+/// Escolha de quanto em quanto tempo o celular sincroniza com o PC.
+class SyncIntervalTile extends StatelessWidget {
+  const SyncIntervalTile({super.key, required this.syncService});
+
+  final ISyncService syncService;
+
+  static const _options = {
+    0: 'Só manual',
+    1: '1 minuto',
+    5: '5 minutos',
+    15: '15 minutos',
+    30: '30 minutos',
+    60: '1 hora',
+    180: '3 horas',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<int>(
+      future: syncService.getSyncInterval(),
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) return const SizedBox.shrink();
+        return ListTile(
+          title: const Text('Sincronizar a cada'),
+          subtitle: const Text(
+              'Com o app aberto e o PC na rede. Ao reabrir, sincroniza se o tempo já passou.'),
+          trailing: DropdownButton<int>(
+            value: snapshot.data,
+            items: [
+              for (final option in _options.entries)
+                DropdownMenuItem(value: option.key, child: Text(option.value)),
+            ],
+            onChanged: (minutes) {
+              if (minutes != null) syncService.setSyncInterval(minutes);
+            },
+          ),
+        );
+      },
+    );
+  }
+}

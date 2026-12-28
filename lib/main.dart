@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_quill/flutter_quill.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'dart:io' show Platform;
@@ -10,6 +11,7 @@ import 'package:alarm/alarm.dart';
 import 'package:app_links/app_links.dart';
 import 'package:workmanager/workmanager.dart';
 import 'app_theme.dart';
+import 'data/desktop_database_path.dart';
 import 'data/interfaces.dart';
 import 'data/models.dart';
 import 'data/repo.dart';
@@ -22,7 +24,11 @@ import 'logic/unified_sync_service.dart';
 import 'logic/image_service.dart';
 import 'logic/image_manager_service.dart';
 import 'logic/auto_backup_service.dart';
+import 'utils/platform_utils.dart';
+import 'logic/pc_discovery.dart';
 import 'ui/home_screen.dart';
+import 'ui/pair_request_overlay.dart';
+import 'ui/unified_editor.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -31,6 +37,8 @@ void main() async {
   
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
     await windowManager.ensureInitialized();
+    await windowManager.setPreventClose(true);
+    windowManager.addListener(_SaveBeforeClose());
     WindowOptions windowOptions = const WindowOptions(
       size: Size(800, 900),
       center: true,
@@ -42,6 +50,10 @@ void main() async {
     });
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
+    await databaseFactory.setDatabasesPath(await prepareDesktopDatabaseDir(
+      supportDir: (await getApplicationSupportDirectory()).path,
+      legacyDir: await databaseFactory.getDatabasesPath(),
+    ));
   }
   await localNotifier.setup(
     appName: 'Notas',
@@ -80,6 +92,23 @@ void main() async {
       repository: gtdRepository,
       notificationService: notificationService,
       syncService: syncService);
+
+  // Mostra na tela o que chegar pela sincronização
+  syncService.onEntitiesChanged = gtdService.loadAllData;
+
+  // Traz a janela para a frente quando um celular pede para conectar
+  if (PlatformUtils.isDesktop()) {
+    PairRequest? shown;
+    syncService.addListener(() async {
+      final request = syncService.pendingPairRequest;
+      if (request == shown) return;
+      shown = request;
+      if (request == null) return;
+      if (await windowManager.isMinimized()) await windowManager.restore();
+      await windowManager.show();
+      await windowManager.focus();
+    });
+  }
 
   // --- Inicialização dos Dados ---
   print('🚀 MAIN: Iniciando carregamento de dados...');
@@ -165,6 +194,25 @@ void main() async {
 }
 
 
+/// No desktop, salva a nota aberta antes de deixar a janela fechar.
+class _SaveBeforeClose extends WindowListener {
+  bool _closing = false;
+  bool _failedBefore = false;
+
+  @override
+  void onWindowClose() async {
+    if (_closing) return;
+    _closing = true;
+    final saved = await UnifiedEditor.saveOpenEditors();
+    // Se falhar, o editor avisa; fechar de novo sai mesmo sem salvar.
+    if (saved || _failedBefore) {
+      await windowManager.destroy();
+    }
+    _failedBefore = true;
+    _closing = false;
+  }
+}
+
 // Função para lidar com o callback do OneDrive
 void _handleOneDriveCallback(Uri uri, OneDriveService oneDriveService) async {
   print('🔗 ONEDRIVE: Processando callback do OneDrive...');
@@ -219,13 +267,30 @@ class GtdApp extends StatefulWidget {
   State<GtdApp> createState() => _GtdAppState();
 }
 
-class _GtdAppState extends State<GtdApp> {
+class _GtdAppState extends State<GtdApp> with WidgetsBindingObserver {
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initializeApp();
+    context.read<ISyncService>().onAppOpened();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      context.read<ISyncService>().onAppOpened();
+    } else if (state == AppLifecycleState.paused) {
+      context.read<ISyncService>().onAppHidden();
+    }
   }
 
   Future<void> _initializeApp() async {
@@ -248,6 +313,7 @@ class _GtdAppState extends State<GtdApp> {
       darkTheme: AppTheme.darkTheme,
       themeMode: ThemeMode.system,
       debugShowCheckedModeBanner: false,
+      builder: (context, child) => PairRequestOverlay(child: child!),
       home: _isLoading
           ? const Scaffold(
               body: Center(

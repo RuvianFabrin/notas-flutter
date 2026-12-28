@@ -5,6 +5,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../data/interfaces.dart';
 import '../logic/network_service.dart';
+import '../logic/sync_address.dart';
 
 class QrCodeScreen extends StatefulWidget {
   const QrCodeScreen({super.key});
@@ -48,13 +49,13 @@ class _QrCodeScreenState extends State<QrCodeScreen> {
       debugPrint('🔍 Porta do servidor: $port');
       debugPrint('🔍 Servidor está rodando: ${syncService.isServerRunning}');
       
-      if (ip != null && port != null) {
+      final code = syncService.accessCode;
+      if (ip != null && port != null && code != null) {
         setState(() {
           _ipAddress = ip;
-          _qrData = 'http://$ip:$port';
+          _qrData = SyncAddress(ip, port, code).toQrData();
           _ipController.text = ip;
         });
-        debugPrint('🔍 QR Code gerado: $_qrData');
       } else {
         setState(() {
           _error = 'IP: $ip, Porta: $port - Verifique se o servidor está rodando';
@@ -70,6 +71,31 @@ class _QrCodeScreenState extends State<QrCodeScreen> {
         _isLoading = false;
       });
     }
+  }
+
+  Future<void> _renewCode() async {
+    final syncService = context.read<ISyncService>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Gerar um código novo?'),
+        content: const Text(
+            'Os celulares já conectados perdem o acesso até escanear o novo QR Code.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Gerar código'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await syncService.renewAccessCode();
+    if (mounted) await _generateQrData(manualIp: _ipAddress);
   }
 
   void _showManualIpDialog() {
@@ -111,6 +137,11 @@ class _QrCodeScreenState extends State<QrCodeScreen> {
       appBar: AppBar(
         title: const Text('QR Code do Servidor'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.key),
+            onPressed: _renewCode,
+            tooltip: 'Gerar código novo',
+          ),
           IconButton(
             icon: const Icon(Icons.edit),
             onPressed: _showManualIpDialog,
@@ -168,10 +199,15 @@ class _QrCodeScreenState extends State<QrCodeScreen> {
                           data: _qrData!,
                           version: QrVersions.auto,
                           size: 250.0,
+                          // Fundo branco para a câmera ler também no tema escuro
+                          backgroundColor: Colors.white,
+                          padding: const EdgeInsets.all(16),
                         ),
                       const SizedBox(height: 24),
                       const Text(
-                        "Aponte a câmera do seu celular para escanear.",
+                        'Escaneie com o app Notas do celular.\n'
+                        'Quem tiver este QR Code pode ler e alterar suas notas.',
+                        textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.grey),
                       ),
                     ],
