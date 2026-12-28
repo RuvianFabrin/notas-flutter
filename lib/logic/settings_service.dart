@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// O que se sabe do último backup deste aparelho.
@@ -38,6 +39,7 @@ class SettingsService {
   // NOVO: Chave para a nova configuração
   static const _autoSyncOnSaveKey = 'auto_sync_on_save';
   static const _syncIntervalKey = 'sync_interval_minutes';
+  static const _themeModeKey = 'theme_mode';
 
   // Configurações de backup automático
   static const _autoBackupEnabledKey = 'auto_backup_enabled';
@@ -51,6 +53,18 @@ class SettingsService {
 
   Future<void> _init() async {
     _prefs ??= await SharedPreferences.getInstance();
+  }
+
+  // --- Tema ---
+  Future<ThemeMode> getThemeMode() async {
+    await _init();
+    return ThemeMode.values.asNameMap()[_prefs?.getString(_themeModeKey)] ??
+        ThemeMode.light;
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    await _init();
+    await _prefs?.setString(_themeModeKey, mode.name);
   }
 
   // --- Porta ---

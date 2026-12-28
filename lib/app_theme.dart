@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 class AppTheme {
   static final ThemeData lightTheme = ThemeData(
@@ -11,6 +12,12 @@ class AppTheme {
       elevation: 0,
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
+      // Com fundo transparente, o Flutter erraria a cor dos ícones do sistema
+      systemOverlayStyle: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+      ),
     ),
     cardTheme: CardThemeData( // CORRIGIDO: Era CardTheme
       elevation: 0,
@@ -31,6 +38,12 @@ class AppTheme {
       elevation: 0,
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
+      // Com fundo transparente, o Flutter erraria a cor dos ícones do sistema
+      systemOverlayStyle: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: Brightness.dark,
+      ),
     ),
     cardTheme: CardThemeData( // CORRIGIDO: Era CardTheme
       elevation: 0,

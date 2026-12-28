@@ -10,6 +10,7 @@ import 'unified_list_page.dart';
 
 
 import 'widgets/sync_status_icon.dart'; // Import do widget customizado
+import 'widgets/theme_picker.dart';
 import 'onedrive_backup_screen.dart'; // Import da tela de backup
 import 'unified_editor.dart'; // Import do editor unificado
 import 'settings_sync_screen.dart'; // Import da tela de configurações e sincronização
@@ -236,6 +237,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   _handleMenuAction(context, 'sync_status');
                 },
               ),
+              const Divider(),
+              const ThemePicker(),
               const Divider(),
 
               ListTile(

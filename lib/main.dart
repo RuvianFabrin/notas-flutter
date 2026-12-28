@@ -21,6 +21,7 @@ import 'logic/notif_service.dart';
 import 'logic/backup_service.dart';
 import 'logic/onedrive_service.dart';
 import 'logic/settings_service.dart';
+import 'logic/theme_controller.dart';
 import 'logic/unified_sync_service.dart';
 import 'logic/image_service.dart';
 import 'logic/image_manager_service.dart';
@@ -74,6 +75,8 @@ void main() async {
 
   // --- Inicialização dos Serviços ---
   final settingsService = SettingsService();
+  final themeController = ThemeController(settingsService);
+  await themeController.load();
   final notificationService = NotificationService();
   await notificationService.init();
   final gtdRepository = GtdRepository();
@@ -177,6 +180,7 @@ void main() async {
         Provider.value(value: settingsService),
         Provider.value(value: imageService),
         // Disponibiliza os serviços que a UI precisa ouvir
+        ChangeNotifierProvider(create: (context) => themeController),
         ChangeNotifierProvider(create: (context) => gtdService),
         ChangeNotifierProvider<ISyncService>(create: (context) => syncService),
         ChangeNotifierProvider(create: (context) => oneDriveService),
@@ -308,7 +312,7 @@ class _GtdAppState extends State<GtdApp> with WidgetsBindingObserver {
       title: 'Notas',
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
-      themeMode: ThemeMode.system,
+      themeMode: context.watch<ThemeController>().value,
       debugShowCheckedModeBanner: false,
       builder: (context, child) => PairRequestOverlay(child: child!),
       home: _isLoading

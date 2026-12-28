@@ -39,6 +39,10 @@ run = "flutter doctor -v"
 description = "Testa o app inteiro no PC, com dados temporários"
 run = "tool/test_pc.sh"
 
+[tasks.instalar-pc]
+description = "Gera e instala o app neste PC, com atalho na área de trabalho"
+run = ["flutter build linux --release", "tool/install_pc.sh"]
+
 [tasks.pc]
 description = "Abre o app no PC (Linux), com hot reload"
 raw = true

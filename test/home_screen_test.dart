@@ -5,6 +5,8 @@ import 'package:gtd_plus/app_theme.dart';
 import 'package:gtd_plus/data/interfaces.dart';
 import 'package:gtd_plus/data/models.dart';
 import 'package:gtd_plus/logic/gtd_service.dart';
+import 'package:gtd_plus/logic/settings_service.dart';
+import 'package:gtd_plus/logic/theme_controller.dart';
 import 'package:gtd_plus/ui/home_screen.dart';
 import 'package:gtd_plus/ui/unified_list_page.dart';
 import 'package:provider/provider.dart';
@@ -20,6 +22,7 @@ Future<FakeRepository> pumpHome(WidgetTester tester, List<Entity> items,
   await tester.pumpWidget(MultiProvider(
     providers: [
       ChangeNotifierProvider.value(value: service),
+      ChangeNotifierProvider(create: (_) => ThemeController(SettingsService())),
       ChangeNotifierProvider<ISyncService>(create: (_) => FakeSync()),
     ],
     child: MaterialApp(theme: theme, home: const HomeScreen()),
