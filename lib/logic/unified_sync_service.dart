@@ -22,7 +22,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   final SettingsService _settingsService;
   HttpServer? _httpServer;
   bool _isServerRunning = false;
-  int _currentPort = 8080;
+  int _currentPort = 8085;
 
   bool _isConnected = false;
   String? _serverIp;
@@ -37,7 +37,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   @override
   String? get connectedServerIp => _serverIp;
   @override
-  int? get connectedServerPort => _isServerRunning  ? _currentPort : null;
+  int? get connectedServerPort => _isServerRunning ? _currentPort : null;
   @override
   bool get isSyncing => _isSyncing;
 
@@ -51,7 +51,10 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<void> startServer() async {
     if (_isServerRunning || !PlatformUtils.isDesktop()) return;
     try {
-      _currentPort = await _findAvailablePort(await _settingsService.getLastUsedPort());
+      // Lógica aprimorada para encontrar uma porta disponível,
+      // começando com a última usada, tentando 8080 como fallback,
+      // e depois procurando a partir de 8085.
+      _currentPort = await _findAvailablePortRobust();
 
       final router = Router()
         ..get('/ping', (_) {
@@ -63,19 +66,23 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         ..get('/images/<fileName>', _handleImageDownload)
         ..post('/images/upload', _handleImageUpload);
 
-      _httpServer = await shelf_io.serve(router, InternetAddress.anyIPv4, _currentPort);
+      _httpServer =
+          await shelf_io.serve(router, InternetAddress.anyIPv4, _currentPort);
       _isServerRunning = true;
       await _settingsService.setLastUsedPort(_currentPort);
-      debugPrint('✅ Servidor iniciado em http://${_httpServer!.address.host}:$_currentPort');
-      
+      debugPrint(
+          '✅ Servidor iniciado em http://${_httpServer!.address.host}:$_currentPort');
+
       // Teste se o servidor responde localmente
       try {
-        final testResponse = await http.get(Uri.parse('http://localhost:$_currentPort/ping'));
-        debugPrint('🧪 Teste local do servidor: ${testResponse.statusCode} - ${testResponse.body}');
+        final testResponse =
+            await http.get(Uri.parse('http://localhost:$_currentPort/ping'));
+        debugPrint(
+            '🧪 Teste local do servidor: ${testResponse.statusCode} - ${testResponse.body}');
       } catch (e) {
         debugPrint('❌ Erro no teste local: $e');
       }
-      
+
       notifyListeners();
     } catch (e) {
       debugPrint('❌ Erro ao iniciar servidor: $e');
@@ -97,8 +104,11 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<bool> connect(String ip, int port) async {
     try {
       debugPrint('🔍 Tentando conectar em: http://$ip:$port/ping');
-      final response = await http.get(Uri.parse('http://$ip:$port/ping')).timeout(const Duration(seconds: 5));
-      debugPrint('🔍 Resposta do servidor: ${response.statusCode} - ${response.body}');
+      final response = await http
+          .get(Uri.parse('http://$ip:$port/ping'))
+          .timeout(const Duration(seconds: 5));
+      debugPrint(
+          '🔍 Resposta do servidor: ${response.statusCode} - ${response.body}');
       if (response.statusCode == 200) {
         _isConnected = true;
         _serverIp = ip;
@@ -120,39 +130,49 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<void> tryAutoConnect() async {
     if (PlatformUtils.isMobile() && await getAutoConnectOnConnect()) {
       final lastConnection = await _settingsService.getLastPcConnectionInfo();
-      if (lastConnection != null && lastConnection['ip'] != null && lastConnection['port'] != null) {
+      if (lastConnection != null &&
+          lastConnection['ip'] != null &&
+          lastConnection['port'] != null) {
         await connect(lastConnection['ip']!, lastConnection['port']!);
       }
     }
   }
-  
+
   /// Tenta iniciar o servidor automaticamente se for desktop e a configuração estiver ativada
   Future<void> tryAutoStartServer() async {
     debugPrint('🔍 tryAutoStartServer: Verificando plataforma...');
-    debugPrint('🔍 tryAutoStartServer: PlatformUtils.isDesktop() = ${PlatformUtils.isDesktop()}');
-    
+    debugPrint(
+        '🔍 tryAutoStartServer: PlatformUtils.isDesktop() = ${PlatformUtils.isDesktop()}');
+
     if (PlatformUtils.isDesktop()) {
-      debugPrint('💻 tryAutoStartServer: Desktop detectado, verificando configuração...');
-      
+      debugPrint(
+          '💻 tryAutoStartServer: Desktop detectado, verificando configuração...');
+
       final autoStart = await _settingsService.getAutoStartServer();
-      debugPrint('🔍 tryAutoStartServer: AutoStart = $autoStart, ServerRunning = $_isServerRunning');
-      
+      debugPrint(
+          '🔍 tryAutoStartServer: AutoStart = $autoStart, ServerRunning = $_isServerRunning');
+
       if (autoStart && !_isServerRunning) {
-        debugPrint('🚀 tryAutoStartServer: Iniciando servidor automaticamente...');
+        debugPrint(
+            '🚀 tryAutoStartServer: Iniciando servidor automaticamente...');
         try {
           await startServer();
           if (_isServerRunning) {
-            debugPrint('✅ tryAutoStartServer: Servidor iniciado automaticamente com sucesso na porta $_currentPort!');
+            debugPrint(
+                '✅ tryAutoStartServer: Servidor iniciado automaticamente com sucesso na porta $_currentPort!');
           } else {
-            debugPrint('❌ tryAutoStartServer: Falha ao iniciar servidor automaticamente');
+            debugPrint(
+                '❌ tryAutoStartServer: Falha ao iniciar servidor automaticamente');
           }
         } catch (e) {
           debugPrint('❌ tryAutoStartServer: Erro ao iniciar servidor: $e');
         }
       } else if (!autoStart) {
-        debugPrint('🔴 tryAutoStartServer: Início automático do servidor está desabilitado');
+        debugPrint(
+            '🔴 tryAutoStartServer: Início automático do servidor está desabilitado');
       } else if (_isServerRunning) {
-        debugPrint('🟡 tryAutoStartServer: Servidor já está rodando na porta $_currentPort');
+        debugPrint(
+            '🟡 tryAutoStartServer: Servidor já está rodando na porta $_currentPort');
       }
     } else {
       debugPrint('📱 tryAutoStartServer: Não é desktop, ignorando auto-start');
@@ -169,10 +189,10 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   @override
   Future<void> performSync() async {
     if (!_isConnected || _isSyncing) return;
-    
+
     _isSyncing = true;
     notifyListeners();
-    
+
     try {
       await _syncEntities();
       await _syncImages();
@@ -188,12 +208,13 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   // NOVO: Método para enviar dados locais para o servidor/cliente
   Future<void> sendDataToRemote() async {
     if (!_isConnected || _isSyncing) return;
-    
+
     _isSyncing = true;
     notifyListeners();
-    
+
     try {
-      debugPrint('📤 INICIANDO ENVIO de dados locais para o dispositivo remoto...');
+      debugPrint(
+          '📤 INICIANDO ENVIO de dados locais para o dispositivo remoto...');
       await _sendEntitiesOnly();
       await _uploadImagesOnly();
       debugPrint('✅ ENVIO CONCLUÍDO com sucesso!');
@@ -208,10 +229,10 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   // NOVO: Método para receber dados do servidor/cliente
   Future<void> receiveDataFromRemote() async {
     if (!_isConnected || _isSyncing) return;
-    
+
     _isSyncing = true;
     notifyListeners();
-    
+
     try {
       debugPrint('📥 INICIANDO RECEBIMENTO de dados do dispositivo remoto...');
       await _receiveEntitiesOnly();
@@ -231,22 +252,27 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       debugPrint('📤 ENVIANDO entidades locais...');
       final localEntities = await _repository.getAll();
       debugPrint('📊 Entidades locais encontradas: ${localEntities.length}');
-      
+
       for (var entity in localEntities) {
-        debugPrint('📝 Entidade: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}');
+        debugPrint(
+            '📝 Entidade: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}');
       }
 
-      final response = await http.post(
-        Uri.parse('http://$_serverIp:$_currentPort/sync'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'entities': localEntities.map((e) => e.toMap()).toList()}),
-      ).timeout(const Duration(seconds: 60));
+      final response = await http
+          .post(
+            Uri.parse('http://$_serverIp:$_currentPort/sync'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(
+                {'entities': localEntities.map((e) => e.toMap()).toList()}),
+          )
+          .timeout(const Duration(seconds: 60));
 
       debugPrint('📡 Resposta do servidor: ${response.statusCode}');
       if (response.statusCode == 200) {
         debugPrint('✅ Entidades enviadas com sucesso!');
       } else {
-        debugPrint('❌ Erro no envio de entidades: ${response.statusCode} - ${response.body}');
+        debugPrint(
+            '❌ Erro no envio de entidades: ${response.statusCode} - ${response.body}');
       }
     } catch (e) {
       debugPrint('❌ ERRO no envio de entidades: $e');
@@ -257,13 +283,15 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<void> _receiveEntitiesOnly() async {
     try {
       debugPrint('📥 SOLICITANDO entidades do servidor...');
-      
+
       // Envia entidades vazias para apenas receber as do servidor
-      final response = await http.post(
-        Uri.parse('http://$_serverIp:$_currentPort/sync'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'entities': []}), // Envia lista vazia
-      ).timeout(const Duration(seconds: 60));
+      final response = await http
+          .post(
+            Uri.parse('http://$_serverIp:$_currentPort/sync'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'entities': []}), // Envia lista vazia
+          )
+          .timeout(const Duration(seconds: 60));
 
       debugPrint('📡 Resposta do servidor: ${response.statusCode}');
       if (response.statusCode == 200) {
@@ -271,20 +299,23 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         final serverEntities = (serverData['entities'] as List)
             .map((data) => Entity.fromMap(data as Map<String, dynamic>))
             .toList();
-        
-        debugPrint('📊 Entidades recebidas do servidor: ${serverEntities.length}');
+
+        debugPrint(
+            '📊 Entidades recebidas do servidor: ${serverEntities.length}');
         for (var entity in serverEntities) {
-          debugPrint('📝 Entidade recebida: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}');
+          debugPrint(
+              '📝 Entidade recebida: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}');
         }
 
         // Mescla com as locais para não perder dados
         final localEntities = await _repository.getAll();
         final finalEntities = _mergeLogic(localEntities, serverEntities);
-        
+
         await _repository.clearAndInsert(finalEntities);
         debugPrint('✅ Entidades recebidas e mescladas com sucesso!');
       } else {
-        debugPrint('❌ Erro ao receber entidades: ${response.statusCode} - ${response.body}');
+        debugPrint(
+            '❌ Erro ao receber entidades: ${response.statusCode} - ${response.body}');
       }
     } catch (e) {
       debugPrint('❌ ERRO no recebimento de entidades: $e');
@@ -296,14 +327,18 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     try {
       debugPrint('📤 ENVIANDO imagens locais...');
       final imagesDir = await _getImagesDirectory();
-      
+
       if (!await imagesDir.exists()) {
         debugPrint('📁 Diretório de imagens não existe');
         return;
       }
-      
-      final localImages = (await imagesDir.list().toList()).whereType<File>().map((f) => p.basename(f.path)).toSet();
-      debugPrint('🔍 Imagens locais encontradas: ${localImages.length} - $localImages');
+
+      final localImages = (await imagesDir.list().toList())
+          .whereType<File>()
+          .map((f) => p.basename(f.path))
+          .toSet();
+      debugPrint(
+          '🔍 Imagens locais encontradas: ${localImages.length} - $localImages');
 
       // Upload de todas as imagens locais
       for (var fileName in localImages) {
@@ -311,8 +346,11 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
           debugPrint('📤 Enviando imagem: $fileName');
           final file = File(p.join(imagesDir.path, fileName));
           if (await file.exists()) {
-            var request = http.MultipartRequest('POST', Uri.parse('http://$_serverIp:$_currentPort/images/upload'));
-            request.files.add(await http.MultipartFile.fromPath('image', file.path, filename: fileName));
+            var request = http.MultipartRequest('POST',
+                Uri.parse('http://$_serverIp:$_currentPort/images/upload'));
+            request.files.add(await http.MultipartFile.fromPath(
+                'image', file.path,
+                filename: fileName));
             final response = await request.send();
             debugPrint('📤 Upload de $fileName: ${response.statusCode}');
           } else {
@@ -333,20 +371,23 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     try {
       debugPrint('📥 BAIXANDO imagens do servidor...');
       final imagesDir = await _getImagesDirectory();
-      
+
       if (!await imagesDir.exists()) {
         await imagesDir.create(recursive: true);
         debugPrint('📁 Diretório de imagens criado');
       }
 
-      final response = await http.get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
+      final response = await http
+          .get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
       if (response.statusCode != 200) {
-        debugPrint('❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
+        debugPrint(
+            '❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
         return;
       }
-      
+
       final serverImages = Set<String>.from(jsonDecode(response.body));
-      debugPrint('🔍 Imagens do servidor encontradas: ${serverImages.length} - $serverImages');
+      debugPrint(
+          '🔍 Imagens do servidor encontradas: ${serverImages.length} - $serverImages');
 
       // Download de todas as imagens do servidor
       for (var fileName in serverImages) {
@@ -355,16 +396,19 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
           final url = 'http://$_serverIp:$_currentPort/images/$fileName';
           debugPrint('📡 URL de download: $url');
           final res = await http.get(Uri.parse(url));
-          debugPrint('📡 Response status: ${res.statusCode}, Content-Length: ${res.contentLength}');
+          debugPrint(
+              '📡 Response status: ${res.statusCode}, Content-Length: ${res.contentLength}');
           if (res.statusCode == 200) {
             final file = File(p.join(imagesDir.path, fileName));
             debugPrint('💾 Salvando em: ${file.path}');
             await file.writeAsBytes(res.bodyBytes);
             final fileExists = await file.exists();
             final fileSize = fileExists ? await file.length() : 0;
-            debugPrint('📥 Download de $fileName: sucesso - Arquivo existe: $fileExists, Tamanho: $fileSize bytes');
+            debugPrint(
+                '📥 Download de $fileName: sucesso - Arquivo existe: $fileExists, Tamanho: $fileSize bytes');
           } else {
-            debugPrint('❌ Erro no download de $fileName: ${res.statusCode} - ${res.body}');
+            debugPrint(
+                '❌ Erro no download de $fileName: ${res.statusCode} - ${res.body}');
           }
         } catch (e) {
           debugPrint('❌ Erro no download de $fileName: $e');
@@ -381,17 +425,21 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       debugPrint('🔄 INICIANDO sincronização de entidades...');
       final localEntities = await _repository.getAll();
       debugPrint('📊 Entidades locais: ${localEntities.length}');
-      
+
       for (var entity in localEntities) {
-        debugPrint('📝 Local: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
+        debugPrint(
+            '📝 Local: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
       }
 
       debugPrint('📡 Enviando para: http://$_serverIp:$_currentPort/sync');
-      final response = await http.post(
-        Uri.parse('http://$_serverIp:$_currentPort/sync'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'entities': localEntities.map((e) => e.toMap()).toList()}),
-      ).timeout(const Duration(seconds: 60));
+      final response = await http
+          .post(
+            Uri.parse('http://$_serverIp:$_currentPort/sync'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(
+                {'entities': localEntities.map((e) => e.toMap()).toList()}),
+          )
+          .timeout(const Duration(seconds: 60));
 
       debugPrint('📡 Resposta do servidor: ${response.statusCode}');
       if (response.statusCode == 200) {
@@ -399,19 +447,21 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         final serverEntities = (serverData['entities'] as List)
             .map((data) => Entity.fromMap(data as Map<String, dynamic>))
             .toList();
-        
+
         debugPrint('📊 Entidades do servidor: ${serverEntities.length}');
         for (var entity in serverEntities) {
-          debugPrint('📝 Servidor: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
+          debugPrint(
+              '📝 Servidor: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
         }
-        
+
         final finalEntities = _mergeLogic(localEntities, serverEntities);
         debugPrint('📊 Entidades após merge: ${finalEntities.length}');
 
         await _repository.clearAndInsert(finalEntities);
         debugPrint('✅ Entidades sincronizadas com sucesso.');
       } else {
-        debugPrint('❌ Erro na resposta do servidor: ${response.statusCode} - ${response.body}');
+        debugPrint(
+            '❌ Erro na resposta do servidor: ${response.statusCode} - ${response.body}');
       }
     } catch (e) {
       debugPrint('❌ ERRO na sincronização de entidades: $e');
@@ -419,68 +469,79 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   }
 
   Future<void> _syncImages() async {
-     try {
-        final imagesDir = await _getImagesDirectory();
-        
-        // Verifica se o diretório existe
-        if (!await imagesDir.exists()) {
-          await imagesDir.create(recursive: true);
-        }
-        
-        final localImages = (await imagesDir.list().toList()).whereType<File>().map((f) => p.basename(f.path)).toSet();
-        debugPrint('🔍 Imagens locais encontradas: ${localImages.length} - $localImages');
+    try {
+      final imagesDir = await _getImagesDirectory();
 
-        final response = await http.get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
-        if (response.statusCode != 200) {
-          debugPrint('❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
-          return;
-        }
-        
-        final serverImages = Set<String>.from(jsonDecode(response.body));
-        debugPrint('🔍 Imagens do servidor encontradas: ${serverImages.length} - $serverImages');
+      // Verifica se o diretório existe
+      if (!await imagesDir.exists()) {
+        await imagesDir.create(recursive: true);
+      }
 
-        final toUpload = localImages.difference(serverImages);
-        final toDownload = serverImages.difference(localImages);
-        
-        debugPrint('📤 Imagens para enviar: ${toUpload.length} - $toUpload');
-        debugPrint('📥 Imagens para baixar: ${toDownload.length} - $toDownload');
+      final localImages = (await imagesDir.list().toList())
+          .whereType<File>()
+          .map((f) => p.basename(f.path))
+          .toSet();
+      debugPrint(
+          '🔍 Imagens locais encontradas: ${localImages.length} - $localImages');
 
-        // Upload de imagens locais que não estão no servidor
-        for (var fileName in toUpload) {
-            try {
-              final file = File(p.join(imagesDir.path, fileName));
-              if (await file.exists()) {
-                var request = http.MultipartRequest('POST', Uri.parse('http://$_serverIp:$_currentPort/images/upload'));
-                request.files.add(await http.MultipartFile.fromPath('image', file.path, filename: fileName));
-                final response = await request.send();
-                debugPrint('📤 Upload de $fileName: ${response.statusCode}');
-              }
-            } catch (e) {
-              debugPrint('❌ Erro no upload de $fileName: $e');
-            }
-        }
+      final response = await http
+          .get(Uri.parse('http://$_serverIp:$_currentPort/images/list'));
+      if (response.statusCode != 200) {
+        debugPrint(
+            '❌ Erro ao obter lista de imagens do servidor: ${response.statusCode}');
+        return;
+      }
 
-        // Download de imagens do servidor que não estão localmente
-        for (var fileName in toDownload) {
-            try {
-              final res = await http.get(Uri.parse('http://$_serverIp:$_currentPort/images/$fileName'));
-              if (res.statusCode == 200) {
-                  final file = File(p.join(imagesDir.path, fileName));
-                  await file.writeAsBytes(res.bodyBytes);
-                  debugPrint('📥 Download de $fileName: sucesso');
-              } else {
-                  debugPrint('❌ Erro no download de $fileName: ${res.statusCode}');
-              }
-            } catch (e) {
-              debugPrint('❌ Erro no download de $fileName: $e');
-            }
+      final serverImages = Set<String>.from(jsonDecode(response.body));
+      debugPrint(
+          '🔍 Imagens do servidor encontradas: ${serverImages.length} - $serverImages');
+
+      final toUpload = localImages.difference(serverImages);
+      final toDownload = serverImages.difference(localImages);
+
+      debugPrint('📤 Imagens para enviar: ${toUpload.length} - $toUpload');
+      debugPrint('📥 Imagens para baixar: ${toDownload.length} - $toDownload');
+
+      // Upload de imagens locais que não estão no servidor
+      for (var fileName in toUpload) {
+        try {
+          final file = File(p.join(imagesDir.path, fileName));
+          if (await file.exists()) {
+            var request = http.MultipartRequest('POST',
+                Uri.parse('http://$_serverIp:$_currentPort/images/upload'));
+            request.files.add(await http.MultipartFile.fromPath(
+                'image', file.path,
+                filename: fileName));
+            final response = await request.send();
+            debugPrint('📤 Upload de $fileName: ${response.statusCode}');
+          }
+        } catch (e) {
+          debugPrint('❌ Erro no upload de $fileName: $e');
         }
-        debugPrint('✅ Sincronização de imagens concluída: ${toUpload.length} enviadas, ${toDownload.length} recebidas.');
+      }
+
+      // Download de imagens do servidor que não estão localmente
+      for (var fileName in toDownload) {
+        try {
+          final res = await http.get(
+              Uri.parse('http://$_serverIp:$_currentPort/images/$fileName'));
+          if (res.statusCode == 200) {
+            final file = File(p.join(imagesDir.path, fileName));
+            await file.writeAsBytes(res.bodyBytes);
+            debugPrint('📥 Download de $fileName: sucesso');
+          } else {
+            debugPrint('❌ Erro no download de $fileName: ${res.statusCode}');
+          }
+        } catch (e) {
+          debugPrint('❌ Erro no download de $fileName: $e');
+        }
+      }
+      debugPrint(
+          '✅ Sincronização de imagens concluída: ${toUpload.length} enviadas, ${toDownload.length} recebidas.');
     } catch (e) {
-        debugPrint('❌ Erro geral na sincronização de imagens: $e');
+      debugPrint('❌ Erro geral na sincronização de imagens: $e');
     }
   }
-
 
   Future<Response> _handleSync(Request request) async {
     final payload = await request.readAsString();
@@ -490,11 +551,11 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
         .toList();
 
     final serverEntities = await _repository.getAll();
-    
+
     final mergedEntities = _mergeLogic(serverEntities, clientEntities);
-    
+
     await _repository.clearAndInsert(mergedEntities);
-    
+
     final finalEntities = await _repository.getAll();
 
     return Response.ok(
@@ -502,21 +563,24 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       headers: {'Content-Type': 'application/json'},
     );
   }
-  
+
   List<Entity> _mergeLogic(List<Entity> server, List<Entity> client) {
-    debugPrint('🔄 MERGE: Entidades servidor: ${server.length}, cliente: ${client.length}');
+    debugPrint(
+        '🔄 MERGE: Entidades servidor: ${server.length}, cliente: ${client.length}');
     final map = <int, Entity>{};
-    
+
     // Adiciona todas as entidades do servidor
     for (var entity in server) {
       map[entity.id] = entity;
-      debugPrint('📝 MERGE: Servidor - ID=${entity.id}, Status=${entity.status.name}, Deleted=${entity.isDeleted}, LastUpdate=${entity.lastUpdatedAt}');
+      debugPrint(
+          '📝 MERGE: Servidor - ID=${entity.id}, Status=${entity.status.name}, Deleted=${entity.isDeleted}, LastUpdate=${entity.lastUpdatedAt}');
     }
-    
+
     // Mescla com entidades do cliente, priorizando a mais recente
     for (var entity in client) {
-      debugPrint('📝 MERGE: Cliente - ID=${entity.id}, Status=${entity.status.name}, Deleted=${entity.isDeleted}, LastUpdate=${entity.lastUpdatedAt}');
-      
+      debugPrint(
+          '📝 MERGE: Cliente - ID=${entity.id}, Status=${entity.status.name}, Deleted=${entity.isDeleted}, LastUpdate=${entity.lastUpdatedAt}');
+
       if (!map.containsKey(entity.id)) {
         // Entidade nova do cliente
         map[entity.id] = entity;
@@ -534,14 +598,15 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
             debugPrint('🗑️ MERGE: Priorizando exclusão para ID=${entity.id}');
           } else if (!entity.isDeleted && serverEntity.isDeleted) {
             // Servidor já tem deletado, mantém
-            debugPrint('🗑️ MERGE: Mantendo exclusão no servidor para ID=${entity.id}');
+            debugPrint(
+                '🗑️ MERGE: Mantendo exclusão no servidor para ID=${entity.id}');
           }
         } else {
           debugPrint('📅 MERGE: Servidor mais recente para ID=${entity.id}');
         }
       }
     }
-    
+
     final result = map.values.toList();
     debugPrint('✅ MERGE: Resultado final: ${result.length} entidades');
     return result;
@@ -550,13 +615,20 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
   Future<Response> _handleImageList(Request request) async {
     final imagesDir = await _getImagesDirectory();
     if (!await imagesDir.exists()) {
-      return Response.ok(jsonEncode([]), headers: {'Content-Type': 'application/json'});
+      return Response.ok(jsonEncode([]),
+          headers: {'Content-Type': 'application/json'});
     }
-    final imageFiles = await imagesDir.list().where((item) => item is File).map((item) => p.basename(item.path)).toList();
-    return Response.ok(jsonEncode(imageFiles), headers: {'Content-Type': 'application/json'});
+    final imageFiles = await imagesDir
+        .list()
+        .where((item) => item is File)
+        .map((item) => p.basename(item.path))
+        .toList();
+    return Response.ok(jsonEncode(imageFiles),
+        headers: {'Content-Type': 'application/json'});
   }
 
-  Future<Response> _handleImageDownload(Request request, String fileName) async {
+  Future<Response> _handleImageDownload(
+      Request request, String fileName) async {
     debugPrint('📡 SERVIDOR: Requisição de download para: $fileName');
     final imagesDir = await _getImagesDirectory();
     final file = File(p.join(imagesDir.path, fileName));
@@ -564,7 +636,8 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     if (await file.exists()) {
       final fileSize = await file.length();
       debugPrint('✅ SERVIDOR: Arquivo encontrado - Tamanho: $fileSize bytes');
-      return Response.ok(file.readAsBytesSync(), headers: {'Content-Type': 'application/octet-stream'});
+      return Response.ok(file.readAsBytesSync(),
+          headers: {'Content-Type': 'application/octet-stream'});
     }
     debugPrint('❌ SERVIDOR: Imagem não encontrada: $fileName');
     return Response.notFound('Imagem não encontrada');
@@ -578,8 +651,9 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
           final contentDisposition = part.headers['content-disposition'];
           if (contentDisposition == null) continue;
 
-          final filename =
-              RegExp(r'filename="([^"]*)"').firstMatch(contentDisposition)?.group(1);
+          final filename = RegExp(r'filename="([^"]*)"')
+              .firstMatch(contentDisposition)
+              ?.group(1);
 
           if (filename != null) {
             final file = File(p.join(imagesDir.path, filename));
@@ -596,7 +670,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
           body: 'Pedido inválido: esperado multipart/form-data.');
     }
   }
-  
+
   Future<Directory> _getImagesDirectory() async {
     final docDir = await getApplicationDocumentsDirectory();
     final imagesDir = Directory(p.join(docDir.path, 'gtd_images'));
@@ -615,7 +689,8 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     int port = startPort;
     while (true) {
       try {
-        final server = await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
+        final server =
+            await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
         await server.close();
         return port;
       } catch (e) {
@@ -626,18 +701,55 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
       }
     }
   }
-  
+
+  /// Lógica robusta para encontrar uma porta disponível.
+  /// Tenta a última porta usada, depois 8080, e então busca a partir de 8085.
+  Future<int> _findAvailablePortRobust() async {
+    // 1. Tenta a última porta usada salva nas configurações
+    final lastUsedPort = await _settingsService.getLastUsedPort();
+    if (await _isPortAvailable(lastUsedPort)) {
+      debugPrint('🔌 Usando a última porta salva: $lastUsedPort');
+      return lastUsedPort;
+    }
+    debugPrint('⚠️ A última porta usada ($lastUsedPort) não está disponível.');
+
+    // 2. Tenta a porta 8080 como um fallback comum
+    const fallbackPort = 8080;
+    if (await _isPortAvailable(fallbackPort)) {
+      debugPrint('🔌 Usando a porta de fallback: $fallbackPort');
+      return fallbackPort;
+    }
+    debugPrint(
+        '⚠️ A porta de fallback ($fallbackPort) também não está disponível.');
+
+    // 3. Procura por uma porta livre a partir de 8085
+    debugPrint('🔍 Procurando por uma porta livre a partir de 8085...');
+    return await _findAvailablePort(8085);
+  }
+
+  /// Verifica se uma porta específica está disponível.
+  Future<bool> _isPortAvailable(int port) async {
+    try {
+      final server =
+          await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
+      await server.close();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   @override
   Future<bool> getAutoConnectOnConnect() {
     return _settingsService.getAutoConnectToLastPc();
   }
-  
+
   @override
   Future<void> setAutoConnectOnConnect(bool value) async {
     await _settingsService.setAutoConnectToLastPc(value);
     notifyListeners();
   }
-  
+
   @override
   Future<bool> getAutoSyncOnSave() {
     return _settingsService.getAutoSyncOnSave();
@@ -649,4 +761,3 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     notifyListeners();
   }
 }
-

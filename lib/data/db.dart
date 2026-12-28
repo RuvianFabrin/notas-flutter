@@ -3,11 +3,12 @@ import 'package:sqflite/sqflite.dart';
 
 class DatabaseHelper {
   // Tornando o nome da base de dados uma constante pública
-  static const databaseName = "GtdPlus.db";
-  static const _databaseVersion = 13;  // INCREMENTADO: Para adicionar colunas de proteção
-  
+  static const databaseName = "notas_sync.db";
+  static const _databaseVersion =
+      13; // INCREMENTADO: Para adicionar colunas de proteção
+
   static const entitiesTable = 'entities';
-  
+
   DatabaseHelper._privateConstructor();
   static final DatabaseHelper instance = DatabaseHelper._privateConstructor();
   static Database? _database;
@@ -70,22 +71,27 @@ class DatabaseHelper {
       await db.execute('DROP TABLE IF EXISTS $entitiesTable');
       await _onCreate(db, newVersion);
     }
-    
+
     // NOVO: Migração para versão 11 - adicionar coluna deletedAt
     if (oldVersion < 11) {
-      await db.execute('ALTER TABLE $entitiesTable ADD COLUMN deletedAt INTEGER');
+      await db
+          .execute('ALTER TABLE $entitiesTable ADD COLUMN deletedAt INTEGER');
     }
-    
+
     // NOVO: Migração para versão 12 - adicionar colunas isPinned e highlightColor
     if (oldVersion < 12) {
-      await db.execute('ALTER TABLE $entitiesTable ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0');
-      await db.execute('ALTER TABLE $entitiesTable ADD COLUMN highlightColor INTEGER');
+      await db.execute(
+          'ALTER TABLE $entitiesTable ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0');
+      await db.execute(
+          'ALTER TABLE $entitiesTable ADD COLUMN highlightColor INTEGER');
     }
-    
+
     // NOVO: Migração para versão 13 - adicionar colunas de proteção
     if (oldVersion < 13) {
-      await db.execute('ALTER TABLE $entitiesTable ADD COLUMN passwordHash TEXT');
-      await db.execute('ALTER TABLE $entitiesTable ADD COLUMN isProtected INTEGER NOT NULL DEFAULT 0');
+      await db
+          .execute('ALTER TABLE $entitiesTable ADD COLUMN passwordHash TEXT');
+      await db.execute(
+          'ALTER TABLE $entitiesTable ADD COLUMN isProtected INTEGER NOT NULL DEFAULT 0');
     }
   }
 
@@ -93,40 +99,44 @@ class DatabaseHelper {
   Future<void> forceSchemaUpdate() async {
     try {
       final db = await database;
-      
+
       // Verifica se as colunas existem
       final result = await db.rawQuery('PRAGMA table_info($entitiesTable)');
       final columns = result.map((e) => e['name']).toList();
-      
+
       if (!columns.contains('passwordHash')) {
-        await db.execute('ALTER TABLE $entitiesTable ADD COLUMN passwordHash TEXT');
+        await db
+            .execute('ALTER TABLE $entitiesTable ADD COLUMN passwordHash TEXT');
         print('✅ Coluna passwordHash adicionada');
       }
-      
+
       if (!columns.contains('isProtected')) {
-        await db.execute('ALTER TABLE $entitiesTable ADD COLUMN isProtected INTEGER NOT NULL DEFAULT 0');
+        await db.execute(
+            'ALTER TABLE $entitiesTable ADD COLUMN isProtected INTEGER NOT NULL DEFAULT 0');
         print('✅ Coluna isProtected adicionada');
       }
-      
+
       if (!columns.contains('deletedAt')) {
-        await db.execute('ALTER TABLE $entitiesTable ADD COLUMN deletedAt INTEGER');
+        await db
+            .execute('ALTER TABLE $entitiesTable ADD COLUMN deletedAt INTEGER');
         print('✅ Coluna deletedAt adicionada');
       }
-      
+
       if (!columns.contains('isPinned')) {
-        await db.execute('ALTER TABLE $entitiesTable ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0');
+        await db.execute(
+            'ALTER TABLE $entitiesTable ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0');
         print('✅ Coluna isPinned adicionada');
       }
-      
+
       if (!columns.contains('highlightColor')) {
-        await db.execute('ALTER TABLE $entitiesTable ADD COLUMN highlightColor INTEGER');
+        await db.execute(
+            'ALTER TABLE $entitiesTable ADD COLUMN highlightColor INTEGER');
         print('✅ Coluna highlightColor adicionada');
       }
-      
+
       print('🔄 Migração do schema concluída');
     } catch (e) {
       print('❌ Erro na migração forçada: $e');
     }
   }
 }
-

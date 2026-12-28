@@ -83,7 +83,7 @@ class PlatformUtils {
   /// Retorna a porta padrão baseada na plataforma
   static int getDefaultPort() {
     if (isDesktop()) {
-      return 8080; // Servidor HTTP
+      return 8085; // Servidor HTTP
     }
     return 0; // Mobile não precisa de porta
   }
@@ -146,9 +146,9 @@ class PlatformUtils {
   static bool areCompatible(String platform1, String platform2) {
     final desktop = ['Windows', 'macOS', 'Linux'];
     final mobile = ['Android', 'iOS'];
-    
+
     return (desktop.contains(platform1) && mobile.contains(platform2)) ||
-           (mobile.contains(platform1) && desktop.contains(platform2));
+        (mobile.contains(platform1) && desktop.contains(platform2));
   }
 
   /// Retorna configurações de rede baseadas na plataforma
@@ -156,7 +156,7 @@ class PlatformUtils {
     return {
       'isServer': isDesktop(),
       'isClient': isMobile(),
-      'defaultPort': isDesktop() ? 8080 : null,
+      'defaultPort': isDesktop() ? 8085 : null,
       'supportsDiscovery': !kIsWeb,
       'requiresQrCode': isMobile(),
       'canGenerateQrCode': isDesktop(),

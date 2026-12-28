@@ -8,11 +8,13 @@ class SettingsService {
   static const _autoConnectToLastPcKey = 'auto_connect_last_pc';
   // NOVO: Chave para a nova configuração
   static const _autoSyncOnSaveKey = 'auto_sync_on_save';
-  
+
   // Configurações de backup automático
   static const _autoBackupEnabledKey = 'auto_backup_enabled';
-  static const _autoBackupFrequencyKey = 'auto_backup_frequency'; // daily, weekly, monthly
-  static const _autoBackupTimeKey = 'auto_backup_time'; // hora em minutos desde meia-noite
+  static const _autoBackupFrequencyKey =
+      'auto_backup_frequency'; // daily, weekly, monthly
+  static const _autoBackupTimeKey =
+      'auto_backup_time'; // hora em minutos desde meia-noite
   static const _maxBackupsKey = 'max_backups';
 
   SharedPreferences? _prefs;
@@ -24,7 +26,7 @@ class SettingsService {
   // --- Porta ---
   Future<int> getLastUsedPort() async {
     await _init();
-    return _prefs?.getInt(_lastUsedPortKey) ?? 8080;
+    return _prefs?.getInt(_lastUsedPortKey) ?? 8085;
   }
 
   Future<void> setLastUsedPort(int port) async {
@@ -38,7 +40,7 @@ class SettingsService {
     // Por padrão, ativar o início automático no Windows
     return _prefs?.getBool(_autoStartServerKey) ?? true;
   }
-  
+
   Future<void> setAutoStartServer(bool value) async {
     await _init();
     await _prefs?.setBool(_autoStartServerKey, value);
@@ -105,7 +107,8 @@ class SettingsService {
 
   Future<int> getAutoBackupTime() async {
     await _init();
-    return _prefs?.getInt(_autoBackupTimeKey) ?? 120; // 2:00 AM por padrão (120 minutos)
+    return _prefs?.getInt(_autoBackupTimeKey) ??
+        120; // 2:00 AM por padrão (120 minutos)
   }
 
   Future<void> setAutoBackupTime(int minutesFromMidnight) async {
@@ -123,4 +126,3 @@ class SettingsService {
     await _prefs?.setInt(_maxBackupsKey, maxBackups);
   }
 }
-
