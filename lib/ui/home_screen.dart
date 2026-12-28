@@ -5,6 +5,7 @@ import '../data/interfaces.dart';
 import '../logic/gtd_service.dart';
 import '../logic/unified_sync_service.dart';
 import '../utils/platform_utils.dart';
+import 'trash_page.dart';
 import 'unified_list_page.dart';
 
 
@@ -32,28 +33,45 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildSearchBar() {
     return Container(
-      constraints: const BoxConstraints(minWidth: 200, maxWidth: 400),
+      constraints: const BoxConstraints(minWidth: 200, maxWidth: 600),
       child: TextField(
         controller: _searchController,
-        decoration: const InputDecoration(
-          hintText: 'Pesquisar...',
-          border: InputBorder.none,
-          hintStyle: TextStyle(color: Colors.black54),
+        textInputAction: TextInputAction.search,
+        textAlignVertical: TextAlignVertical.center,
+        decoration: InputDecoration(
+          hintText: 'Pesquisar notas',
+          isDense: true,
+          filled: true,
+          fillColor: Theme.of(context).colorScheme.surfaceContainerHigh,
+          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(24),
+            borderSide: BorderSide.none,
+          ),
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: _searchController.text.isEmpty
+              ? null
+              : IconButton(
+                  icon: const Icon(Icons.clear),
+                  tooltip: 'Limpar pesquisa',
+                  onPressed: () {
+                    _searchController.clear();
+                    _updateSearch('');
+                  },
+                ),
         ),
-        style: const TextStyle(color: Colors.black),
-        onChanged: (value) {
-          // Passar a pesquisa para a UnifiedListPage
-          final state = _unifiedListKey.currentState;
-          if (state != null) {
-            try {
-              (state as dynamic).updateSearch(value);
-            } catch (e) {
-              print('Erro ao atualizar pesquisa: $e');
-            }
-          }
-        },
+        onChanged: _updateSearch,
       ),
     );
+  }
+
+  void _updateSearch(String value) {
+    setState(() {}); // Mostra ou esconde o botão de limpar
+    // Passar a pesquisa para a UnifiedListPage
+    final state = _unifiedListKey.currentState;
+    if (state != null) {
+      (state as dynamic).updateSearch(value);
+    }
   }
 
   void _createAndOpenNote(BuildContext context) async {
@@ -93,6 +111,12 @@ class _HomeScreenState extends State<HomeScreen> {
         break;
       case 'refresh':
         _handleRefreshAction(context);
+        break;
+      case 'trash':
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (context) => const TrashPage()),
+        );
         break;
       case 'sync_status':
         // Navegar para a tela de Configurações e Sincronização
@@ -142,13 +166,12 @@ class _HomeScreenState extends State<HomeScreen> {
       appBar: AppBar(
         title: _buildSearchBar(),
         centerTitle: true,
-        toolbarHeight: 48, // Reduzir altura do AppBar
-        // Título removido
+        toolbarHeight: 64,
       ),
       body: UnifiedListPage(
         key: _unifiedListKey,
         entityType: EntityType.reference, 
-        title: 'Referência'
+        title: 'Notas'
       ),
       floatingActionButton: Stack(
         children: [
@@ -253,6 +276,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 onTap: () {
                   Navigator.pop(context);
                   _handleMenuAction(context, 'refresh');
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: const Text('Lixeira'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _handleMenuAction(context, 'trash');
                 },
               ),
               if (PlatformUtils.isMobile()) ...[

@@ -34,7 +34,7 @@ void main() async {
     WindowOptions windowOptions = const WindowOptions(
       size: Size(800, 900),
       center: true,
-      title: 'GTD+',
+      title: 'Notas',
     );
     windowManager.waitUntilReadyToShow(windowOptions, () async {
       await windowManager.show();
@@ -44,7 +44,7 @@ void main() async {
     databaseFactory = databaseFactoryFfi;
   }
   await localNotifier.setup(
-    appName: 'GTD+',
+    appName: 'Notas',
     shortcutPolicy: ShortcutPolicy.requireCreate,
   );
   await Alarm.init();
@@ -243,7 +243,7 @@ class _GtdAppState extends State<GtdApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'GTD+',
+      title: 'Notas',
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
       themeMode: ThemeMode.system,

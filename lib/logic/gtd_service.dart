@@ -124,10 +124,18 @@ class GtdService extends ChangeNotifier {
     _triggerAutoSync();
   }
   
+  Entity? _findById(int id) {
+    for (final entity in _entities) {
+      if (entity.id == id) return entity;
+    }
+    return null;
+  }
+
   // NOVO: Soft delete - marca como deletado sem remover fisicamente
   Future<void> deleteEntity(int id) async {
-    final entity = _entities.firstWhere((e) => e.id == id, orElse: () => Entity.newItem(title: '', type: EntityType.inbox));
-    if(entity.title.isNotEmpty){
+    // Notas podem não ter título, então a busca é só pelo ID.
+    final entity = _findById(id);
+    if (entity != null) {
        _notificationService.cancelNotifications(entity);
        // Marca como deletado em vez de excluir
        final deletedEntity = entity.markAsDeleted();
@@ -137,17 +145,32 @@ class GtdService extends ChangeNotifier {
     }
   }
 
-  // NOVO: Exclusão permanente (apenas para limpeza)
-  Future<void> permanentlyDeleteEntity(int id) async {
-    await _repository.delete(id);
-    await loadAllData();
+  /// Notas na lixeira, da excluída mais recentemente para a mais antiga.
+  List<Entity> get deletedNotes => _entities
+      .where((e) => e.type == EntityType.reference && e.isDeleted && !e.isPurged)
+      .toList()
+    ..sort((a, b) => (b.deletedAt ?? b.lastUpdatedAt)
+        .compareTo(a.deletedAt ?? a.lastUpdatedAt));
+
+  /// Exclui de vez itens que já estão na lixeira. Não pode ser desfeito.
+  Future<void> purgeEntities(Iterable<int> ids) async {
+    try {
+      for (final id in ids.toList()) {
+        final entity = _findById(id);
+        if (entity != null && entity.isDeleted) {
+          await _repository.update(entity.purge());
+        }
+      }
+    } finally {
+      await loadAllData();
+    }
     _triggerAutoSync();
   }
 
   // NOVO: Restaurar entidade deletada
   Future<void> restoreEntity(int id) async {
-    final entity = _entities.firstWhere((e) => e.id == id, orElse: () => Entity.newItem(title: '', type: EntityType.inbox));
-    if(entity.title.isNotEmpty && entity.isDeleted){
+    final entity = _findById(id);
+    if (entity != null && entity.isDeleted) {
        final restoredEntity = entity.restore();
        await _repository.update(restoredEntity);
        await loadAllData();

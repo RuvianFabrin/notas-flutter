@@ -7,7 +7,9 @@ import 'package:provider/provider.dart';
 import '../data/models.dart';
 import '../logic/gtd_service.dart';
 import '../utils/highlight_colors.dart';
+import '../utils/note_text.dart';
 import '../utils/platform_utils.dart';
+import '../utils/text_search.dart';
 import 'unified_editor.dart';
 import 'time_tracking_dialog.dart';
 
@@ -45,7 +47,7 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
     super.initState();
     searchController.addListener(() {
       setState(() {
-        searchQuery = searchController.text.toLowerCase();
+        searchQuery = normalizeForSearch(searchController.text);
       });
     });
   }
@@ -77,7 +79,7 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
   // NOVO: Método público para atualizar pesquisa
   void updateSearch(String query) {
     setState(() {
-      searchQuery = query.toLowerCase();
+      searchQuery = normalizeForSearch(query);
       searchController.text = query;
     });
   }
@@ -93,7 +95,7 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Confirmar Exclusão'),
-        content: Text('Você tem certeza que deseja excluir "${item.title}"?'),
+        content: Text('Você tem certeza que deseja excluir "${_getDisplayText(item)}"?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -116,7 +118,7 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
         if (mounted) {
           setState(() {});
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('${item.title} foi excluído')),
+            SnackBar(content: Text('"${_getDisplayText(item)}" foi excluída')),
           );
         }
       } catch (e) {
@@ -132,26 +134,19 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
   Widget _buildItemCard(Entity item, int index) {
     final backgroundColor = HighlightColors.getBackgroundColor(item.highlightColor);
     final borderColor = HighlightColors.getBorderColor(item.highlightColor);
+    final colorScheme = Theme.of(context).colorScheme;
+    // As cores de destaque são sempre claras, então pedem texto escuro nos dois temas.
+    final textColor = backgroundColor != null ? Colors.black87 : colorScheme.onSurface;
+    final dateColor = backgroundColor != null ? Colors.black54 : colorScheme.onSurfaceVariant;
     
     return Container(
-      margin: const EdgeInsets.only(
-        left: 0,
-        right: 0,
-      ),
+      margin: const EdgeInsets.only(bottom: 6),
       decoration: BoxDecoration(
-        color: backgroundColor ?? Colors.white,
+        color: backgroundColor ?? colorScheme.surfaceContainerLow,
         borderRadius: BorderRadius.circular(8),
         border: borderColor != null 
           ? Border.all(color: borderColor, width: 2)
-          : null,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.grey.withOpacity(0.2),
-            spreadRadius: 1,
-            blurRadius: 3,
-            offset: const Offset(0, 1),
-          ),
-        ],
+          : Border.all(color: colorScheme.outlineVariant),
       ),
       child: InkWell(
         onTap: () => _editItem(item),
@@ -186,7 +181,8 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
                         _getDisplayText(item),
                         style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: item.isPinned ? FontWeight.bold : FontWeight.normal,
-                          fontSize: 13,
+                          fontSize: 15,
+                          color: textColor,
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -197,7 +193,7 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
                       DateFormat('dd/MM/yyyy HH:mm').format(DateTime.fromMillisecondsSinceEpoch(item.lastUpdatedAt)),
                       style: TextStyle(
                         fontSize: 12,
-                        color: Colors.grey[500],
+                        color: dateColor,
                       ),
                     ),
 
@@ -670,8 +666,13 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
               child: service.isLoading
                   ? const Center(child: CircularProgressIndicator())
                   : items.isEmpty
-                      ? const Center(
-                          child: Text('Nenhum item encontrado'),
+                      ? Center(
+                          child: Text(
+                            searchQuery.isEmpty
+                                ? 'Nenhuma nota ainda.\nToque em + para criar a primeira.'
+                                : 'Nenhuma nota encontrada.',
+                            textAlign: TextAlign.center,
+                          ),
                         )
                       : ListView.builder(
                           padding: const EdgeInsets.fromLTRB(8, 0, 8, 80),
@@ -685,44 +686,10 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
           ],
         ),
       ),
-      floatingActionButton: service.entities.isEmpty && !service.isLoading
-          ? FloatingActionButton(
-              onPressed: _refreshData,
-              tooltip: 'Recarregar dados',
-              child: const Icon(Icons.refresh),
-            )
-          : null,
     );
   }
 
-  String _getDisplayText(Entity item) {
-    String text = '';
-    
-    // Se há descrição, usar ela
-    if (item.description != null && item.description!.isNotEmpty) {
-      try {
-        final document = quill.Document.fromJson(jsonDecode(item.description!));
-        text = document.toPlainText().trim();
-      } catch (e) {
-        text = item.description!.trim();
-      }
-    }
-    
-    // Se não há texto da descrição ou está vazio, usar o título
-    if (text.isEmpty) {
-      text = item.title.isNotEmpty ? item.title : 'Sem título';
-    } else {
-      // Pegar apenas a primeira linha
-      text = text.split('\n').first;
-    }
-    
-    // Limitar a 62 caracteres
-    if (text.length > 62) {
-      text = text.substring(0, 62);
-    }
-    
-    return text;
-  }
+  String _getDisplayText(Entity item) => noteDisplayText(item);
 
   Widget _buildSubtitle(Entity item) {
     return Column(
@@ -764,9 +731,9 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
     final filteredItems = searchQuery.isEmpty
         ? rawItems
         : rawItems.where((item) {
-            final titleMatch = item.title.toLowerCase().contains(searchQuery);
+            final titleMatch = normalizeForSearch(item.title).contains(searchQuery);
             final contentMatch = _getContentForSearch(item).contains(searchQuery);
-            final tagMatch = item.tags.any((tag) => tag.toLowerCase().contains(searchQuery));
+            final tagMatch = item.tags.any((tag) => normalizeForSearch(tag).contains(searchQuery));
             return titleMatch || contentMatch || tagMatch;
           }).toList();
 
@@ -779,7 +746,9 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
       // Depois, ordena pela opção selecionada
       int comparison;
       if (_sortOption == SortOption.title) {
-        comparison = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        // Ordena pelo texto mostrado na lista, pois notas podem não ter título
+        comparison = normalizeForSearch(_getDisplayText(a))
+            .compareTo(normalizeForSearch(_getDisplayText(b)));
       } else {
         comparison = a.lastUpdatedAt.compareTo(b.lastUpdatedAt);
       }
@@ -793,9 +762,9 @@ class _UnifiedListPageState extends State<UnifiedListPage> {
     if (item.description == null || item.description!.isEmpty) return '';
     try {
       final document = quill.Document.fromJson(jsonDecode(item.description!));
-      return document.toPlainText().toLowerCase();
+      return normalizeForSearch(document.toPlainText());
     } catch (e) {
-      return item.description!.toLowerCase();
+      return normalizeForSearch(item.description!);
     }
   }
 

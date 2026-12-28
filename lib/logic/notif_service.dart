@@ -15,7 +15,7 @@ class NotificationService implements INotificationService {
         [
           NotificationChannel(
             channelKey: 'alarm_channel',
-            channelName: 'Alarmes GTD+',
+            channelName: 'Alarmes',
             channelDescription: 'Canal para notificações de alarme com som.',
             defaultColor: Colors.blue,
             ledColor: Colors.white,

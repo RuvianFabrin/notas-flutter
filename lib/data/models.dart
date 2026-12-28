@@ -132,6 +132,7 @@ class Entity {
     List<String>? tags,
     int? totalMinutesSpent,
     int? deletedAt,  // NOVO: Para soft delete
+    bool clearDeletedAt = false,
     bool? isPinned,   // NOVO: Fixação
     int? highlightColor, // NOVO: Cor de destaque
     bool clearHighlightColor = false, // NOVO: Para remover cor
@@ -153,7 +154,7 @@ class Entity {
       weeklyRecurrenceDays: weeklyRecurrenceDays ?? this.weeklyRecurrenceDays,
       tags: tags ?? this.tags,
       totalMinutesSpent: totalMinutesSpent ?? this.totalMinutesSpent,
-      deletedAt: deletedAt ?? this.deletedAt,  // NOVO: Para soft delete
+      deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),  // NOVO: Para soft delete
       isPinned: isPinned ?? this.isPinned,     // NOVO: Fixação
       highlightColor: clearHighlightColor ? null : (highlightColor ?? this.highlightColor), // NOVO: Cor
       passwordHash: passwordHash ?? this.passwordHash, // NOVO: Senha
@@ -172,11 +173,29 @@ class Entity {
   Entity restore() {
     return copyWith(
       status: EntityStatus.active,
-      deletedAt: null,
+      clearDeletedAt: true,
+    );
+  }
+
+  /// Apaga todo o conteúdo e deixa só uma marca vazia de exclusão.
+  /// Sem essa marca, a sincronização traria a nota de volta do outro aparelho.
+  Entity purge() {
+    return Entity(
+      id: id,
+      title: '',
+      type: type,
+      status: EntityStatus.deleted,
+      createdAt: createdAt,
+      lastUpdatedAt: generateTimestamp(),
+      deletedAt: deletedAt ?? generateTimestamp(),
     );
   }
 
   bool get isDeleted => status == EntityStatus.deleted;
+
+  /// Excluída de vez: restou só a marca, que não deve aparecer na lixeira.
+  bool get isPurged =>
+      isDeleted && title.isEmpty && (description == null || description!.isEmpty);
 
   Map<String, dynamic> toMap() {
     return {

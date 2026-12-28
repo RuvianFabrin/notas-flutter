@@ -27,7 +27,8 @@ class UnifiedEditor extends StatefulWidget {
   State<UnifiedEditor> createState() => _UnifiedEditorState();
 }
 
-class _UnifiedEditorState extends State<UnifiedEditor> {
+class _UnifiedEditorState extends State<UnifiedEditor>
+    with WidgetsBindingObserver {
   late TextEditingController titleController;
   late EntityType currentType;
   late List<String> tags;
@@ -38,8 +39,18 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   quill.QuillController? quillController;
   bool isSaving = false;
   bool hasChanges = false;
-  // NOVO: Guarda o estado inicial da entidade para comparação
+  // Última versão gravada da entidade, para comparação
   late Entity _initialEntity;
+  // Conteúdo do editor na última gravação
+  String? _savedContent;
+  // Hashtags que estavam no texto na última gravação
+  Set<String> _savedHashtags = {};
+  // Se a nota já existe no banco (uma nota nova só é criada uma vez)
+  late bool _isPersisted;
+  // Gravação em andamento, para nunca haver duas ao mesmo tempo
+  Future<bool>? _saveInProgress;
+  bool _isLeaving = false;
+  late GtdService _service;
   
   // Serviços para gerenciamento de imagens
   late ImageService _imageService;
@@ -51,6 +62,9 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _service = context.read<GtdService>();
+    _isPersisted = !widget.isNewItem;
     _initialEntity = widget.entity;
     titleController = TextEditingController(text: widget.entity.title);
     currentType = widget.entity.type;
@@ -68,11 +82,11 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     _editorScrollController = QuillScrollFix.createImageAwareScrollController();
     
     initializeQuillController();
-    final service = context.read<GtdService>();
-    allAvailableTags = service.allTags.toList();
+    _savedContent = _currentContent;
+    _savedHashtags = _extractHashtagsFromQuillText();
+    allAvailableTags = _service.allTags.toList();
     
     titleController.addListener(onChanged);
-    quillController?.addListener(onChanged);
     
     // Configurar foco inicial no editor após o build
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -93,19 +107,21 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   
   Timer? _debounceTimer;
   
-  void _checkChanges() {
-    final isTitleChanged = titleController.text != _initialEntity.title;
-    final isQuillChanged = quillController != null &&
-        jsonEncode(quillController!.document.toDelta().toJson()) != _initialEntity.description;
-    final areTagsChanged = !listEquals(tags, _initialEntity.tags);
+  String? get _currentContent => quillController == null
+      ? null
+      : jsonEncode(quillController!.document.toDelta().toJson());
 
-    final currentChanges = isTitleChanged || isQuillChanged || areTagsChanged;
+  bool get _hasUnsavedChanges =>
+      titleController.text != _initialEntity.title ||
+      _currentContent != _savedContent ||
+      !listEquals(tags, _initialEntity.tags);
+
+  void _checkChanges() {
+    final currentChanges = _hasUnsavedChanges;
     if (currentChanges != hasChanges) {
-      if (mounted) {
-        setState(() {
-          hasChanges = currentChanges;
-        });
-      }
+      setState(() {
+        hasChanges = currentChanges;
+      });
     }
     if (currentChanges) {
       _startAutoSaveTimer();
@@ -114,13 +130,10 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     }
   }
 
-  void _startAutoSaveTimer() {
-  _autoSaveTimer?.cancel();
-  _autoSaveTimer = Timer(const Duration(seconds: 2), () {
-      if (hasChanges && !isSaving) {
-        // Dispara o save em paralelo, sem await
-        saveChanges();
-      }
+  void _startAutoSaveTimer([Duration delay = const Duration(seconds: 2)]) {
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = Timer(delay, () {
+      if (mounted) _preserveFocus(saveChanges);
     });
   }
 
@@ -174,13 +187,19 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // O Android pode encerrar o app em segundo plano sem avisar
+    if (state != AppLifecycleState.resumed) saveChanges();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     titleController.removeListener(onChanged);
     quillController?.removeListener(onChanged);
-    // Salvar alterações pendentes ao fechar a tela
-    if (hasChanges && !isSaving) {
-      // O save é disparado, mas não aguardamos o término para não travar o dispose
-      saveChanges();
+    // Se a tela foi removida sem passar pelo "voltar", salva o que faltou
+    if (!_isLeaving && _hasUnsavedChanges) {
+      _saveAfterDispose();
     }
     titleController.dispose();
     tagInputController.dispose();
@@ -221,60 +240,109 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
     }
   }
 
-  Future<void> saveChanges() async {
-    if (isSaving || !hasChanges) return;
+  /// Grava as alterações pendentes. Retorna false se não conseguiu.
+  /// Se já houver uma gravação em andamento, espera por ela, que também
+  /// inclui o que for digitado enquanto isso.
+  Future<bool> saveChanges() {
+    return _saveInProgress ??=
+        _saveUntilUpToDate().whenComplete(() => _saveInProgress = null);
+  }
 
-    // Preservar foco durante a operação de save
-    _preserveFocus(() {
-      // Dispara o save em paralelo, sem bloquear a edição
-      isSaving = true;
-      final currentTags = List<String>.from(tags);
-      final currentTitle = titleController.text;
-      final currentTypeValue = currentType;
-      final currentDescription = quillController != null
-          ? jsonEncode(quillController!.document.toDelta().toJson())
-          : _initialEntity.description;
-
-      // Processar tags antes de salvar (em paralelo)
-      _syncTagsWithQuillContent();
-
-      // Executar save em background sem perder foco
-      Future(() async {
-        final service = context.read<GtdService>();
-        final messenger = ScaffoldMessenger.of(context);
-
-        final updatedEntity = _initialEntity.copyWith(
-          title: currentTitle,
-          description: currentDescription,
-          type: currentTypeValue,
-          tags: currentTags,
-        );
-
-        print('💾 Salvando entidade com tags: \\${updatedEntity.tags}');
-
-        if (widget.isNewItem) {
-          await service.createEntity(updatedEntity);
-          _initialEntity = updatedEntity;
-        } else {
-          await service.updateEntity(updatedEntity);
-          _initialEntity = updatedEntity;
-        }
-
-        if (mounted) {
-          setState(() {
-            isSaving = false;
-            hasChanges = false;
-          });
-          _cancelAutoSaveTimer();
-          messenger.showSnackBar(
-            const SnackBar(
-              content: Text('Salvo com sucesso!'),
-              duration: Duration(seconds: 2),
-            ),
-          );
-        }
+  Future<bool> _saveUntilUpToDate() async {
+    var success = true;
+    while (mounted && _hasUnsavedChanges) {
+      _cancelAutoSaveTimer();
+      if (!isSaving) setState(() => isSaving = true);
+      try {
+        await _persist(_buildUpdatedEntity());
+      } catch (e) {
+        debugPrint('❌ Erro ao salvar a nota: $e');
+        success = false;
+        break;
+      }
+    }
+    if (mounted) {
+      setState(() {
+        isSaving = false;
+        hasChanges = _hasUnsavedChanges;
       });
-    });
+      if (!success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Não foi possível salvar. Tentando de novo...'),
+            backgroundColor: Colors.red,
+          ),
+        );
+        _startAutoSaveTimer(const Duration(seconds: 5));
+      }
+    }
+    return success;
+  }
+
+  /// Junta em uma entidade tudo o que está na tela agora.
+  Entity _buildUpdatedEntity() {
+    _syncTagsWithQuillContent();
+    return _initialEntity.copyWith(
+      title: titleController.text,
+      description: _currentContent,
+      type: currentType,
+      tags: List<String>.from(tags),
+    );
+  }
+
+  Future<void> _persist(Entity entity) async {
+    final hashtags = _extractHashtagsFromQuillText();
+    if (_isPersisted) {
+      await _service.updateEntity(entity);
+    } else {
+      await _service.createEntity(entity);
+      _isPersisted = true;
+    }
+    _initialEntity = entity;
+    _savedContent = entity.description;
+    _savedHashtags = hashtags;
+  }
+
+  void _saveAfterDispose() async {
+    // Copia o conteúdo antes que os controllers sejam descartados
+    final entity = _buildUpdatedEntity();
+    try {
+      await _saveInProgress;
+      await _persist(entity);
+    } catch (e) {
+      debugPrint('❌ Erro ao salvar a nota ao fechar: $e');
+    }
+  }
+
+  Future<void> _leave() async {
+    if (_isLeaving) return;
+    _isLeaving = true;
+    final navigator = Navigator.of(context);
+    if (!await saveChanges()) {
+      if (!mounted) return;
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Não foi possível salvar'),
+          content: const Text('Se sair agora, as últimas alterações serão perdidas.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Sair sem salvar'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Continuar editando'),
+            ),
+          ],
+        ),
+      );
+      if (discard != true) {
+        _isLeaving = false;
+        return;
+      }
+    }
+    if (mounted) navigator.pop();
   }
 
   void deleteItem() async {
@@ -402,14 +470,12 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
   }
   
   void _syncTagsWithQuillContent() {
-    // Extrair hashtags do conteúdo do Quill
-    final quillHashtags = _extractHashtagsFromQuillText();
-    
-    // Manter tags existentes (não processar campo de pesquisa como tags)
-    final allTags = quillHashtags.toList();
-    
-    // Atualizar tags
-    tags = allTags;
+    // Troca as hashtags do texto e mantém as tags que não vieram dele
+    final hashtags = _extractHashtagsFromQuillText();
+    tags = {
+      ...tags.where((tag) => !_savedHashtags.contains(tag)),
+      ...hashtags,
+    }.toList();
     
     print('🏷️ Tags finais processadas no salvamento: $tags');
   }
@@ -623,13 +689,7 @@ class _UnifiedEditorState extends State<UnifiedEditor> {
       canPop: false,
       onPopInvoked: (didPop) async {
         if (didPop) return;
-        // Salvar se houver mudanças antes de sair
-        if (hasChanges && !isSaving) {
-          await saveChanges();
-        }
-        if (context.mounted) {
-          Navigator.of(context).pop();
-        }
+        await _leave();
       },
       child: Scaffold(
       appBar: AppBar(

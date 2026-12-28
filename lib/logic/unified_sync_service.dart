@@ -309,7 +309,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
 
         // Mescla com as locais para não perder dados
         final localEntities = await _repository.getAll();
-        final finalEntities = _mergeLogic(localEntities, serverEntities);
+        final finalEntities = mergeEntities(localEntities, serverEntities);
 
         await _repository.clearAndInsert(finalEntities);
         debugPrint('✅ Entidades recebidas e mescladas com sucesso!');
@@ -454,7 +454,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
               '📝 Servidor: ID=${entity.id}, Tipo=${entity.type}, Título=${entity.title}, LastUpdate=${entity.lastUpdatedAt}');
         }
 
-        final finalEntities = _mergeLogic(localEntities, serverEntities);
+        final finalEntities = mergeEntities(localEntities, serverEntities);
         debugPrint('📊 Entidades após merge: ${finalEntities.length}');
 
         await _repository.clearAndInsert(finalEntities);
@@ -552,7 +552,7 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
 
     final serverEntities = await _repository.getAll();
 
-    final mergedEntities = _mergeLogic(serverEntities, clientEntities);
+    final mergedEntities = mergeEntities(serverEntities, clientEntities);
 
     await _repository.clearAndInsert(mergedEntities);
 
@@ -564,7 +564,8 @@ class UnifiedSyncService extends ChangeNotifier implements ISyncService {
     );
   }
 
-  List<Entity> _mergeLogic(List<Entity> server, List<Entity> client) {
+  @visibleForTesting
+  List<Entity> mergeEntities(List<Entity> server, List<Entity> client) {
     debugPrint(
         '🔄 MERGE: Entidades servidor: ${server.length}, cliente: ${client.length}');
     final map = <int, Entity>{};
